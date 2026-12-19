@@ -1,0 +1,30 @@
+{
+  "version": 1,
+  "authorization": {
+    "owner_name": "Acme Studio Ltd",
+    "owner_email": "owner@acme-studio.example",
+    "permission_ref": "SOW-2026-014, signed PDF received by email 2026-12-15",
+    "granted_on": "2026-12-15"
+  },
+  "window": {
+    "start": "2026-12-18T00:00:00Z",
+    "end": "2027-01-16T23:59:59Z"
+  },
+  "environment": "staging",
+  "targets": {
+    "hosts": ["staging.acme-studio.example", "*.preview.acme-studio.example"],
+    "api_bases": ["https://api.acme-studio.example/v1"],
+    "supabase_projects": ["abcdefghijklmnopqrst"]
+  },
+  "allowed_actions": ["read", "canary_write"],
+  "canary_tables": ["canary_notes"],
+  "limits": {
+    "max_requests": 500,
+    "max_requests_per_second": 2
+  },
+  "emergency_contact": {
+    "name": "Jane Doe",
+    "email": "jane@acme-studio.example",
+    "phone": "+21620123456"
+  }
+}

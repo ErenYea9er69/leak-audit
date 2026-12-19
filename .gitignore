@@ -1,0 +1,8 @@
+node_modules
+dist
+STOP
+*.tgz
+*.usage.json
+*.usage.json.lock
+*.usage.json.*.tmp
+*.evidence/

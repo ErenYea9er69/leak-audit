@@ -1,0 +1,38 @@
+{
+  "name": "stranger-test",
+  "version": "0.2.0",
+  "description": "Stranger Test audit. Phase 1: scope and authorization guard. Phase 2: evidence ledger, redactor, data minimizer, auto-purge.",
+  "type": "module",
+  "license": "UNLICENSED",
+  "bin": {
+    "stranger-test": "dist/src/cli.js"
+  },
+  "main": "dist/src/index.js",
+  "types": "dist/src/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/src/index.d.ts",
+      "default": "./dist/src/index.js"
+    }
+  },
+  "files": [
+    "dist/src",
+    "scope.example.json",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "npm run build && node --test dist/test/scope.test.js dist/test/guard.test.js dist/test/hardening.test.js dist/test/budget.test.js dist/test/resolve.test.js dist/test/cli.test.js dist/test/no-direct-network.test.js dist/test/redact.test.js dist/test/minimize.test.js dist/test/ledger.test.js dist/test/purge.test.js dist/test/evidence-boundary.test.js",
+    "prepublishOnly": "npm test"
+  },
+  "dependencies": {
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.8",
+    "typescript": "~5.9.3"
+  }
+}

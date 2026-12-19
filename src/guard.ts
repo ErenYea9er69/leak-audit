@@ -1,0 +1,415 @@
+import { existsSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileBudget, memoryBudget, type BudgetStore } from "./budget.js";
+import {
+  ActionNotAllowedError,
+  InvalidRequestError,
+  KillSwitchError,
+  LimitViolationError,
+  OutOfScopeError,
+  PlatformBlockedError,
+  TransportError,
+} from "./errors.js";
+import { hostMatches, isBlockedHost, isBlockedPath, restPath } from "./platform.js";
+import { isPublicAddress, resolveAll } from "./resolve.js";
+import { assertValidated, assertWindowOpen, engagementId, scopeSource, type Scope } from "./scope.js";
+import { VERSION } from "./version.js";
+
+const READ_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
+const WRITE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
+// Headers that could change the method, the row window, the path or the apparent client behind the guard's back,
+// or that the HTTP stack must set itself.
+const FORBIDDEN_HEADERS = new Set([
+  "host", "range",
+  "x-http-method", "x-http-method-override", "x-method-override",
+  "x-original-url", "x-rewrite-url", "x-forwarded-host", "x-forwarded-server", "x-forwarded-path",
+  "x-forwarded-prefix", "x-forwarded-uri", "x-host", "forwarded",
+  "x-forwarded-for", "x-real-ip", "x-client-ip", "true-client-ip", "cf-connecting-ip", "x-originating-ip",
+  "content-length", "transfer-encoding", "connection", "keep-alive", "upgrade", "te", "trailer", "expect",
+  "proxy-authorization", "proxy-connection",
+]);
+// PostgREST picks the schema from these headers, so on a write they can redirect it from the declared canary table
+// to a same-named table in another exposed schema.
+const SCHEMA_HEADERS = new Set(["accept-profile", "content-profile"]);
+const HEADER_NAME_RE = /^[a-z0-9!#$%&'*+.^_`|~-]+$/;
+const HEADER_VALUE_BAD_RE = /[\u0000-\u0008\u000a-\u001f\u007f]/;
+const MAX_HEADERS = 30;
+const MAX_HEADER_VALUE = 8192;
+const MAX_BODY_BYTES = 64 * 1024;
+const MAX_LIMIT = 3;
+const MAX_RESPONSE_BYTES = 5 * 1024 * 1024;
+const TIMEOUT_MS = 15_000;
+
+export interface GuardRequest {
+  method?: string;
+  url: string;
+  headers?: Record<string, string>;
+  body?: string;
+}
+
+/** A request the policy accepted, normalised. Nothing has been sent. */
+export interface Approved {
+  method: string;
+  url: string;
+  headers: Record<string, string>;
+  body?: string;
+}
+
+export interface GuardResponse {
+  requestId: number;
+  sentAt: number;
+  method: string;
+  url: string;
+  status: number;
+  headers: Record<string, string>;
+  body: string;
+  truncated: boolean;
+}
+
+export interface GuardOptions {
+  /** The only network boundary. Defaults to global fetch. Tests inject a recorder. */
+  transport?: typeof fetch;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+  /** If this file exists, the kill switch is engaged. Once seen, it stays engaged. Default: STOP next to the scope file. */
+  killFile?: string;
+  /**
+   * Where the request count and pacing are kept so they survive new guards and new processes.
+   * Default: `<scope file>.usage.json` for a scope from loadScope; shared in memory for one from parseScope.
+   */
+  usageFile?: string;
+  /**
+   * Returns every IP a host resolves to. Each request is refused if any address is not public.
+   * Default: the OS resolver, used whenever the real network transport is used. Tests that inject a transport skip it.
+   */
+  resolveHost?: (host: string) => Promise<readonly string[]>;
+}
+
+export interface Guard {
+  /** Policy only: throws a typed error or returns the normalised request. No network, no budget used. */
+  evaluate(req: GuardRequest): Approved;
+  /** The one function every check sends traffic through. */
+  request(req: GuardRequest): Promise<GuardResponse>;
+  kill(reason?: string): void;
+  stats(): { sent: number; remaining: number; killed: boolean };
+}
+
+// Scopes built in memory share one budget per scope object, however many guards are created from it.
+const memoryStores = new WeakMap<Scope, BudgetStore>();
+
+/** Origin and path only. Query strings carry apikey= and tokens, so they never go into an error message. */
+function safeUrl(u: URL): string {
+  return `${u.origin}${u.pathname}${u.search ? "?…" : ""}`;
+}
+
+/**
+ * Names of every embedded resource in a PostgREST `select`, as the dotted path its `.limit` parameter uses.
+ * Returns null when the text cannot be parsed, which the caller treats as a refusal.
+ */
+export function embedPaths(select: string): string[] | null {
+  const paths: string[] = [];
+  const stack: (string | null)[] = []; // null marks an aggregate such as count() or price.sum()
+  let token = "";
+  for (const ch of select) {
+    if (ch === "(") {
+      const [head = ""] = token.trim().split("!");
+      const colon = head.indexOf(":");
+      const name = colon === -1 ? head : head.slice(colon + 1);
+      const label = colon === -1 ? head : head.slice(0, colon);
+      if (/(?:^|\.)(?:count|sum|avg|max|min)$/.test(name)) {
+        stack.push(null);
+      } else {
+        if (label === "" || /[^A-Za-z0-9_.*-]/.test(label)) return null;
+        const path = [...stack.filter((s): s is string => s !== null), label].join(".");
+        paths.push(path);
+        stack.push(label);
+      }
+      token = "";
+    } else if (ch === ")") {
+      if (stack.length === 0) return null;
+      stack.pop();
+      token = "";
+    } else if (ch === ",") {
+      token = "";
+    } else {
+      token += ch;
+    }
+  }
+  return stack.length === 0 ? paths : null;
+}
+
+export function createGuard(scope: Scope, opts: GuardOptions = {}): Guard {
+  assertValidated(scope);
+
+  const now = opts.now ?? Date.now;
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const realNetwork = opts.transport === undefined;
+  const transport = opts.transport ?? globalThis.fetch;
+  if (realNetwork && process.env["NODE_TLS_REJECT_UNAUTHORIZED"] === "0") {
+    throw new InvalidRequestError("NODE_TLS_REJECT_UNAUTHORIZED=0 disables certificate checks; evidence from an unverified connection is worthless");
+  }
+  const resolveHost = opts.resolveHost ?? (realNetwork ? resolveAll : undefined);
+
+  const actions = new Set<string>(scope.allowed_actions);
+  const canary = new Set<string>(scope.canary_tables);
+  const projectHosts = scope.targets.supabase_projects.map((ref) => `${ref}.supabase.co`);
+  const hostPatterns = [...scope.targets.hosts, ...projectHosts];
+  const apiBases = scope.targets.api_bases.map((b) => new URL(b));
+  const minIntervalMs = Math.ceil(1000 / scope.limits.max_requests_per_second);
+  const userAgent = `stranger-test/${VERSION} (authorized security audit; contact ${scope.emergency_contact.email})`;
+
+  const source = scopeSource(scope);
+  const killFile = opts.killFile ?? (source !== undefined ? join(dirname(source), "STOP") : undefined);
+  const usageFile = opts.usageFile ?? (source !== undefined ? `${source}.usage.json` : undefined);
+  const limits = { max: scope.limits.max_requests, intervalMs: minIntervalMs };
+  let budget: BudgetStore;
+  if (usageFile !== undefined) {
+    budget = fileBudget({ ...limits, path: usageFile, engagement: engagementId(scope) });
+  } else {
+    budget = memoryStores.get(scope) ?? memoryBudget(limits);
+    memoryStores.set(scope, budget);
+  }
+
+  let killed: string | null = null;
+  let queue: Promise<unknown> = Promise.resolve();
+
+  assertWindow();
+  assertNotKilled();
+
+  function assertNotKilled(): void {
+    if (killed === null && killFile !== undefined && existsSync(killFile)) {
+      killed = `kill file ${killFile} present`;
+    }
+    if (killed !== null) throw new KillSwitchError(`kill switch engaged: ${killed}`);
+  }
+
+  function assertWindow(): void {
+    assertWindowOpen(scope, now());
+  }
+
+  function normalizeMethod(method: string | undefined): string {
+    const m = (method ?? "GET").toUpperCase();
+    if (!/^[A-Z]{3,10}$/.test(m)) throw new InvalidRequestError(`malformed method: ${method}`);
+    return m;
+  }
+
+  function parseUrl(raw: string): URL {
+    let u: URL;
+    try {
+      u = new URL(raw);
+    } catch {
+      throw new InvalidRequestError("not a valid URL");
+    }
+    if (u.protocol !== "https:") throw new InvalidRequestError(`only https is allowed, got ${u.protocol}`);
+    if (u.username || u.password) throw new InvalidRequestError("credentials in URLs are not allowed");
+    if (u.port) throw new InvalidRequestError("non-default ports are not allowed");
+    if (/%2f|%5c|%00/i.test(u.pathname)) throw new InvalidRequestError("encoded slashes and NUL bytes in paths are not allowed");
+    u.hash = "";
+    return u;
+  }
+
+  function assertNotPlatform(u: URL): void {
+    if (isBlockedHost(u.hostname)) {
+      throw new PlatformBlockedError(`${u.hostname} is platform infrastructure and is never touched`);
+    }
+    if (isBlockedPath(u.pathname)) {
+      throw new PlatformBlockedError(`auth endpoints are never touched: ${u.pathname}`);
+    }
+  }
+
+  function assertInTargets(u: URL): void {
+    if (hostPatterns.some((p) => hostMatches(u.hostname, p))) return;
+    const withinBase = apiBases.some((b) => {
+      if (u.origin !== b.origin) return false;
+      const prefix = b.pathname.endsWith("/") ? b.pathname : `${b.pathname}/`;
+      return u.pathname === b.pathname || u.pathname.startsWith(prefix);
+    });
+    if (!withinBase) throw new OutOfScopeError(`${u.hostname}${u.pathname} is not in the declared targets`);
+  }
+
+  // Paths that different servers and proxies read differently are refused rather than guessed at.
+  function assertPathShape(u: URL): void {
+    if (/\/\/|;|%25/i.test(u.pathname)) {
+      throw new InvalidRequestError("empty path segments, semicolons and double-encoded characters are not allowed");
+    }
+  }
+
+  function canaryTable(u: URL): string | null {
+    if (!projectHosts.includes(u.hostname)) return null;
+    const m = /^\/rest\/v1\/([a-z_][a-z0-9_]*)$/.exec(u.pathname);
+    return m && canary.has(m[1]!) ? m[1]! : null;
+  }
+
+  function assertAction(method: string, u: URL, body: string | undefined): void {
+    if (body !== undefined) {
+      if (typeof body !== "string") throw new InvalidRequestError("body must be a string");
+      if (Buffer.byteLength(body, "utf8") > MAX_BODY_BYTES) throw new InvalidRequestError(`body is larger than ${MAX_BODY_BYTES} bytes`);
+    }
+    if (READ_METHODS.has(method)) {
+      if (!actions.has("read")) throw new ActionNotAllowedError("read is not in allowed_actions");
+      if (body !== undefined) throw new ActionNotAllowedError(`${method} with a body is not allowed`);
+      return;
+    }
+    if (WRITE_METHODS.has(method)) {
+      if (!actions.has("canary_write")) throw new ActionNotAllowedError(`${method} rejected: scope is read-only`);
+      if (canaryTable(u) === null) {
+        throw new ActionNotAllowedError(`${method} rejected: ${u.pathname} is not a declared canary table`);
+      }
+      return;
+    }
+    throw new ActionNotAllowedError(`method ${method} is not allowed`);
+  }
+
+  function assertLimit(method: string, u: URL): void {
+    for (const key of new Set(u.searchParams.keys())) {
+      if (key !== "limit" && !key.endsWith(".limit")) continue;
+      const values = u.searchParams.getAll(key);
+      const v = values[0] ?? "";
+      if (values.length !== 1 || !/^\d{1,3}$/.test(v) || Number(v) > MAX_LIMIT) {
+        throw new LimitViolationError(`${key} must be a single integer <= ${MAX_LIMIT}`);
+      }
+    }
+    // Decoded and case-folded, so /%72est/v1/x, /REST/v1/x and /rest/v1/%78 are all recognised as table reads.
+    if (method !== "GET" || restPath(u.pathname) === null) return;
+    if (!u.searchParams.has("limit")) throw new LimitViolationError(`GET ${u.pathname} requires limit<=${MAX_LIMIT}`);
+    for (const select of u.searchParams.getAll("select")) {
+      const paths = embedPaths(select);
+      if (paths === null) throw new LimitViolationError("select could not be parsed; refusing a read it cannot bound");
+      for (const p of paths) {
+        if (!u.searchParams.has(`${p}.limit`)) {
+          throw new LimitViolationError(`embedded resource ${p} needs ${p}.limit<=${MAX_LIMIT}, otherwise each row drags in all its children`);
+        }
+      }
+    }
+  }
+
+  function buildHeaders(h: Record<string, string> | undefined, method: string): Record<string, string> {
+    const entries = Object.entries(h ?? {});
+    if (entries.length > MAX_HEADERS) throw new InvalidRequestError(`more than ${MAX_HEADERS} headers`);
+    const out: Record<string, string> = { "user-agent": userAgent };
+    for (const [k, v] of entries) {
+      const key = k.toLowerCase();
+      if (!HEADER_NAME_RE.test(key)) throw new InvalidRequestError(`header name ${JSON.stringify(k)} is not valid`);
+      if (FORBIDDEN_HEADERS.has(key)) throw new InvalidRequestError(`header ${k} is not allowed`);
+      if (typeof v !== "string" || HEADER_VALUE_BAD_RE.test(v) || v.length > MAX_HEADER_VALUE) {
+        throw new InvalidRequestError(`header ${k} has an invalid value`);
+      }
+      if (SCHEMA_HEADERS.has(key) && WRITE_METHODS.has(method) && v.trim() !== "public") {
+        throw new InvalidRequestError(`header ${k} may only be "public" on a write: canary tables are declared in the public schema`);
+      }
+      if (key !== "user-agent") out[key] = v;
+    }
+    return out;
+  }
+
+  function evaluate(req: GuardRequest): Approved {
+    assertNotKilled();
+    assertWindow();
+    const method = normalizeMethod(req.method);
+    const url = parseUrl(req.url);
+    assertNotPlatform(url);
+    assertInTargets(url);
+    assertPathShape(url);
+    assertAction(method, url, req.body);
+    assertLimit(method, url);
+    const headers = buildHeaders(req.headers, method);
+    return { method, url: url.href, headers, ...(req.body !== undefined ? { body: req.body } : {}) };
+  }
+
+  // Catches a declared host that points into the operator's own network (loopback, RFC 1918, cloud metadata).
+  // A DNS-rebinding host can still answer differently at connect time; run the tool from a network with no route to
+  // internal ranges if the scope file comes from someone you do not trust.
+  async function assertPublicTarget(host: string): Promise<void> {
+    if (resolveHost === undefined) return;
+    let addresses: readonly string[];
+    try {
+      addresses = await resolveHost(host);
+    } catch (cause) {
+      throw new TransportError(`DNS lookup for ${host} failed: ${(cause as Error).message}`);
+    }
+    if (addresses.length === 0 || addresses.some((a) => !isPublicAddress(a))) {
+      throw new OutOfScopeError(`${host} resolves to a non-public address; refusing to connect`);
+    }
+  }
+
+  async function readCapped(res: Response): Promise<{ text: string; truncated: boolean }> {
+    if (!res.body) return { text: "", truncated: false };
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    let truncated = false;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.length;
+      if (total > MAX_RESPONSE_BYTES) {
+        chunks.push(value.subarray(0, value.length - (total - MAX_RESPONSE_BYTES)));
+        truncated = true;
+        await reader.cancel();
+        break;
+      }
+      chunks.push(value);
+    }
+    return { text: Buffer.concat(chunks).toString("utf8"), truncated };
+  }
+
+  async function send(req: GuardRequest): Promise<GuardResponse> {
+    const approved = evaluate(req);
+    const target = new URL(approved.url);
+    await assertPublicTarget(target.hostname);
+
+    // Consumes one request from the shared budget and returns the earliest time the rate cap allows it.
+    const { requestId, slotAt } = budget.reserve(now());
+    const wait = slotAt - now();
+    if (wait > 0) await sleep(wait);
+    assertNotKilled();
+    assertWindow();
+
+    const sentAt = now();
+    let res: Response;
+    try {
+      res = await transport(approved.url, {
+        method: approved.method,
+        headers: approved.headers,
+        body: approved.body,
+        redirect: "manual", // a redirect to another host must come back through request() and be judged again
+        signal: AbortSignal.timeout(TIMEOUT_MS),
+      });
+    } catch (cause) {
+      throw new TransportError(`${approved.method} ${safeUrl(target)} failed: ${(cause as Error).message}`);
+    }
+    let capped: { text: string; truncated: boolean };
+    try {
+      capped = await readCapped(res);
+    } catch (cause) {
+      throw new TransportError(`${approved.method} ${safeUrl(target)} failed while reading the response: ${(cause as Error).message}`);
+    }
+    return {
+      requestId,
+      sentAt,
+      method: approved.method,
+      url: approved.url,
+      status: res.status,
+      headers: Object.fromEntries(res.headers.entries()),
+      body: capped.text,
+      truncated: capped.truncated,
+    };
+  }
+
+  return {
+    evaluate,
+    request(req) {
+      // One request at a time: budget, pacing and kill checks cannot race.
+      const run = queue.then(() => send(req));
+      queue = run.catch(() => undefined);
+      return run;
+    },
+    kill(reason = "operator") {
+      killed ??= reason;
+    },
+    stats() {
+      const sent = budget.used();
+      return { sent, remaining: Math.max(0, scope.limits.max_requests - sent), killed: killed !== null };
+    },
+  };
+}

@@ -1,0 +1,276 @@
+import { createHash } from "node:crypto";
+import { readFileSync, statSync } from "node:fs";
+import { resolve } from "node:path";
+import { z } from "zod";
+import {
+  AuthorizationMissingError,
+  ScopeInvalidError,
+  ScopeNotFoundError,
+  StrangerTestError,
+  WindowExpiredError,
+  WindowNotOpenError,
+} from "./errors.js";
+import {
+  HOSTNAME_RE,
+  HOST_PATTERN_RE,
+  isBlockedHost,
+  isBlockedPath,
+  isMultiTenantBase,
+} from "./platform.js";
+
+// Hard ceilings in code. A typo in a scope file cannot raise them.
+export const MAX_WINDOW_DAYS = 30;
+export const MAX_REQUESTS_CAP = 2000;
+export const MAX_RPS_CAP = 5;
+const MAX_SCOPE_FILE_BYTES = 256 * 1024;
+
+// No control or format characters (newlines, ANSI escapes, bidi overrides): these strings end up in terminals and reports.
+const PLAIN = /^[^\p{Cc}\p{Cf}]*$/u;
+const isPlain = (s: string): boolean => PLAIN.test(s);
+const text = z.string().trim().min(1).max(200).refine(isPlain, "must not contain control characters");
+const email = z.email().max(254);
+const tableName = z.string().regex(/^[a-z_][a-z0-9_]{0,62}$/, "lowercase table name, letters, digits, underscore");
+
+const AuthorizationSchema = z.strictObject({
+  owner_name: text,
+  owner_email: email,
+  permission_ref: z.string().trim().min(3).max(300).refine(isPlain, "must not contain control characters"),
+  granted_on: z
+    .string()
+    .regex(/^\d{4}-\d{2}-\d{2}$/, "use YYYY-MM-DD")
+    .refine((s) => new Date(`${s}T00:00:00Z`).toISOString().startsWith(s), "not a real calendar date"),
+});
+
+const WindowSchema = z.strictObject({
+  start: z.iso.datetime({ offset: true }),
+  end: z.iso.datetime({ offset: true }),
+});
+
+const TargetsSchema = z.strictObject({
+  hosts: z.array(z.string().max(253).regex(HOST_PATTERN_RE, "lowercase DNS name, optional leading *.")).max(50).default([]),
+  api_bases: z.array(z.string().max(500)).max(50).default([]),
+  supabase_projects: z.array(z.string().regex(/^[a-z]{20}$/, "Supabase project ref is 20 lowercase letters")).max(10).default([]),
+});
+
+const LimitsSchema = z.strictObject({
+  max_requests: z.number().int().min(1).max(MAX_REQUESTS_CAP),
+  max_requests_per_second: z.number().positive().max(MAX_RPS_CAP),
+});
+
+const ContactSchema = z.strictObject({
+  name: text,
+  email,
+  phone: z.string().regex(/^\+[1-9]\d{6,14}$/, "E.164 phone number, for example +21620123456"),
+});
+
+const ScopeSchema = z
+  .strictObject({
+    version: z.literal(1),
+    authorization: AuthorizationSchema,
+    window: WindowSchema,
+    environment: z.enum(["production", "staging", "preview"]),
+    targets: TargetsSchema,
+    allowed_actions: z.array(z.enum(["read", "canary_write"])).min(1).max(2),
+    canary_tables: z.array(tableName).max(20).default([]),
+    limits: LimitsSchema,
+    emergency_contact: ContactSchema,
+  })
+  .superRefine((s, ctx) => {
+    const add = (path: (string | number)[], message: string) => ctx.addIssue({ code: "custom", path, message });
+
+    const start = Date.parse(s.window.start);
+    const end = Date.parse(s.window.end);
+    if (end <= start) add(["window", "end"], "must be after window.start");
+    else if (end - start > MAX_WINDOW_DAYS * 86_400_000) add(["window", "end"], `window is longer than ${MAX_WINDOW_DAYS} days`);
+    // Compare in UTC: a start written as 2026-12-18T00:30:00+05:00 is still 2026-12-17 in UTC.
+    if (end > start && s.authorization.granted_on > new Date(start).toISOString().slice(0, 10)) {
+      add(["authorization", "granted_on"], "permission must be granted on or before window.start");
+    }
+
+    const t = s.targets;
+    if (t.hosts.length + t.api_bases.length + t.supabase_projects.length === 0) {
+      add(["targets"], "declare at least one host, api_base or supabase_project");
+    }
+
+    t.hosts.forEach((h, i) => {
+      const wildcard = h.startsWith("*.");
+      const base = wildcard ? h.slice(2) : h;
+      if (isBlockedHost(base)) add(["targets", "hosts", i], `${h} is platform infrastructure and can never be a target`);
+      if (wildcard && isMultiTenantBase(base)) {
+        add(["targets", "hosts", i], `${h} would authorise other people's apps on a shared domain; list exact hosts instead`);
+      }
+    });
+
+    t.api_bases.forEach((b, i) => {
+      const path = ["targets", "api_bases", i];
+      let u: URL;
+      try {
+        u = new URL(b);
+      } catch {
+        add(path, "not a valid URL");
+        return;
+      }
+      if (u.protocol !== "https:") add(path, "must be https");
+      if (u.username || u.password || u.search || u.hash) add(path, "no credentials, query string or fragment");
+      if (u.port) add(path, "no port; non-default ports are never contacted");
+      // URL() silently resolves "/v1/../" to "/", which would widen the target to the whole host.
+      const rawPath = /^https:\/\/[^/?#]+(\/[^?#]*)?/i.exec(b)?.[1] ?? "";
+      if (b.includes("\\")) add(path, "backslashes are not allowed; URL() would silently turn them into slashes");
+      else if (rawPath !== "" && rawPath !== u.pathname) add(path, "path must be written in canonical form (no dot segments, backslashes or odd encodings)");
+      if (/%|;|\/\//.test(u.pathname)) add(path, "path must not contain percent-encoding, semicolons or empty segments");
+      if (!HOSTNAME_RE.test(u.hostname)) add(path, "host must be a DNS name (no IP addresses, no localhost)");
+      else if (isBlockedHost(u.hostname)) add(path, `${u.hostname} is platform infrastructure and can never be a target`);
+      if (isBlockedPath(u.pathname)) add(path, "auth endpoints can never be a target");
+    });
+
+    if (new Set(s.allowed_actions).size !== s.allowed_actions.length) add(["allowed_actions"], "duplicate action");
+    if (s.allowed_actions.includes("canary_write")) {
+      if (s.canary_tables.length === 0) add(["canary_tables"], "canary_write requires at least one canary table");
+      if (t.supabase_projects.length === 0) add(["targets", "supabase_projects"], "canary_write requires a Supabase project");
+    }
+  });
+
+export type Scope = z.infer<typeof ScopeSchema>;
+
+// Only objects produced by parseScope are accepted by createGuard. A hand-built object is rejected.
+const validated = new WeakSet<object>();
+
+// Where a scope was loaded from. Lets the guard find the STOP file and the usage file next to it by default.
+const sources = new WeakMap<object, string>();
+export function scopeSource(scope: Scope): string | undefined {
+  return sources.get(scope);
+}
+
+/** Identifies one engagement: who authorised it and when. Targets and limits can change without resetting the budget. */
+export function engagementId(scope: Scope): string {
+  return createHash("sha256").update(JSON.stringify([scope.authorization, scope.window])).digest("hex").slice(0, 32);
+}
+
+function deepFreeze<T>(o: T): T {
+  if (o !== null && typeof o === "object" && !Object.isFrozen(o)) {
+    Object.freeze(o);
+    for (const v of Object.values(o)) deepFreeze(v);
+  }
+  return o;
+}
+
+function formatIssues(issues: readonly z.core.$ZodIssue[]): string {
+  return issues.map((i) => `${i.path.join(".") || "(root)"}: ${i.message}`).join("; ");
+}
+
+export function parseScope(raw: unknown): Scope {
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) {
+    throw new ScopeInvalidError("scope must be a JSON object");
+  }
+  const auth = (raw as Record<string, unknown>)["authorization"];
+  if (auth === undefined || auth === null) {
+    throw new AuthorizationMissingError("authorization record is missing; no scope, no scan");
+  }
+  const result = ScopeSchema.safeParse(raw);
+  if (!result.success) {
+    const authIssues = result.error.issues.filter((i) => i.path[0] === "authorization");
+    if (authIssues.length > 0) {
+      throw new AuthorizationMissingError(`authorization record is incomplete: ${formatIssues(authIssues)}`, {
+        issues: authIssues,
+      });
+    }
+    throw new ScopeInvalidError(`scope is invalid: ${formatIssues(result.error.issues)}`, {
+      issues: result.error.issues,
+    });
+  }
+  const scope = deepFreeze(result.data);
+  validated.add(scope);
+  return scope;
+}
+
+export function assertValidated(scope: Scope): void {
+  if (!validated.has(scope)) {
+    throw new ScopeInvalidError("scope was not produced by loadScope/parseScope; refusing to run");
+  }
+}
+
+export function loadScope(path: string): Scope {
+  let content: string;
+  try {
+    const st = statSync(path);
+    if (!st.isFile()) throw new ScopeNotFoundError(`${path} is not a file`);
+    if (st.size > MAX_SCOPE_FILE_BYTES) throw new ScopeInvalidError(`${path} is larger than ${MAX_SCOPE_FILE_BYTES} bytes`);
+    content = readFileSync(path, "utf8");
+  } catch (e) {
+    if (e instanceof StrangerTestError) throw e;
+    throw new ScopeNotFoundError(`cannot read scope file ${path}: ${(e as Error).message}`);
+  }
+  content = content.replace(/^\uFEFF/, ""); // Notepad and some editors write a BOM; JSON.parse rejects it
+  let raw: unknown;
+  try {
+    raw = JSON.parse(content);
+  } catch (e) {
+    throw new ScopeInvalidError(`${path} is not valid JSON: ${(e as Error).message}`);
+  }
+  // JSON.parse keeps the last of two equal keys without a word. In a legal boundary that must not be silent.
+  const dup = findDuplicateKey(content);
+  if (dup !== null) throw new ScopeInvalidError(`${path} has the key ${dup} twice; keep one`);
+  const scope = parseScope(raw);
+  sources.set(scope, resolve(path));
+  return scope;
+}
+
+/** Walks text that JSON.parse already accepted and returns the dotted path of the first repeated object key. */
+export function findDuplicateKey(src: string): string | null {
+  let i = 0;
+  const skip = (): void => {
+    while (i < src.length && " \t\n\r".includes(src[i]!)) i++;
+  };
+  const string = (): string => {
+    const start = i++;
+    while (src[i] !== '"') i += src[i] === "\\" ? 2 : 1;
+    i++;
+    return JSON.parse(src.slice(start, i)) as string;
+  };
+  const value = (path: string): string | null => {
+    skip();
+    const c = src[i];
+    if (c === "{") {
+      i++;
+      const seen = new Set<string>();
+      for (;;) {
+        skip();
+        if (src[i] === "}") { i++; return null; }
+        if (src[i] === ",") { i++; continue; }
+        const key = string();
+        const here = path === "" ? key : `${path}.${key}`;
+        if (seen.has(key)) return here;
+        seen.add(key);
+        skip();
+        i++; // the colon
+        const d = value(here);
+        if (d !== null) return d;
+      }
+    }
+    if (c === "[") {
+      i++;
+      let n = 0;
+      for (;;) {
+        skip();
+        if (src[i] === "]") { i++; return null; }
+        if (src[i] === ",") { i++; continue; }
+        const d = value(`${path}[${n++}]`);
+        if (d !== null) return d;
+      }
+    }
+    if (c === '"') { string(); return null; }
+    while (i < src.length && !",}] \t\n\r".includes(src[i]!)) i++;
+    return null;
+  };
+  return value("");
+}
+
+export function windowBounds(scope: Scope): { start: number; end: number } {
+  return { start: Date.parse(scope.window.start), end: Date.parse(scope.window.end) };
+}
+
+export function assertWindowOpen(scope: Scope, nowMs: number): void {
+  const { start, end } = windowBounds(scope);
+  if (nowMs < start) throw new WindowNotOpenError(`engagement window opens at ${scope.window.start}`);
+  if (nowMs > end) throw new WindowExpiredError(`engagement window closed at ${scope.window.end}`);
+}
