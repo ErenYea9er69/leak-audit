@@ -5,12 +5,16 @@ export { assertWindowOpen, findDuplicateKey, loadScope, parseScope, windowBounds
 export { fileBudget, memoryBudget } from "./budget.js";
 export type { BudgetStore, Reservation } from "./budget.js";
 export { isPublicAddress } from "./resolve.js";
+export { createPinnedTransport } from "./pinned.js";
+export type { PinnedOptions, Transport } from "./pinned.js";
 export type { Scope } from "./scope.js";
 export { createRedactor, KINDS, MASKS } from "./redact.js";
 export type { Kind, Redactor, RedactorOptions, Tally } from "./redact.js";
 export { minimizeBody } from "./minimize.js";
-export type { MinimizedBody } from "./minimize.js";
+export type { MinimizedBody, MinimizeOptions } from "./minimize.js";
 export { createLedger } from "./ledger.js";
+export { createRecorder } from "./recorder.js";
+export type { Recorded, Recorder } from "./recorder.js";
 export type { Ledger, LedgerOptions, RecordOptions } from "./ledger.js";
 export { verifyLedger } from "./ledger-format.js";
 export type { Line, RequestLine, VerifyReport } from "./ledger-format.js";

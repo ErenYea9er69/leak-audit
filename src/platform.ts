@@ -34,8 +34,15 @@ const BLOCKED_HOSTS = [
   "github.com", "*.github.com",
   "api.openai.com", "api.anthropic.com",
   "auth0.com", "*.auth0.com",
+  "okta.com", "*.okta.com", "oktapreview.com", "*.oktapreview.com",
+  "clerk.com", "*.clerk.com", "clerk.accounts.dev", "*.clerk.accounts.dev",
   "accounts.google.com", "oauth2.googleapis.com",
   "identitytoolkit.googleapis.com", "securetoken.googleapis.com",
+  // Other Supabase-owned domains (older and internal names). Project hosts are <ref>.supabase.co only.
+  "supabase.io", "*.supabase.io", "supabase.net", "*.supabase.net", "supabase.green", "*.supabase.green", "supabase.red", "*.supabase.red",
+  // Payment processors, like Stripe and PayPal above.
+  "paddle.com", "*.paddle.com", "lemonsqueezy.com", "*.lemonsqueezy.com", "braintreegateway.com", "*.braintreegateway.com",
+  "adyen.com", "*.adyen.com", "squareup.com", "*.squareup.com", "razorpay.com", "*.razorpay.com",
 ];
 
 export function isBlockedHost(host: string): boolean {
@@ -64,10 +71,14 @@ export function isBlockedPath(path: string): boolean {
   return /(?:^|\/)auth\/v1(?:\/|$)/.test(normalizePath(path));
 }
 
-/** The PostgREST table path (`/rest/v1/<name>...`) after decoding and case folding, or null if this is not one. */
+/**
+ * The PostgREST table path (`/rest/v1/<name>...`) after decoding and case folding, or null if this is not one.
+ * Matched anywhere in the path, like the auth block above: behind a reverse proxy the same table read can arrive as
+ * `/supabase/rest/v1/users` or `/v1/rest/v1/users`, and the `limit` rule must not depend on where the prefix sits.
+ */
 export function restPath(pathname: string): string | null {
   const n = normalizePath(pathname);
-  return /^\/rest\/v1\/[^/]+/.test(n) ? n : null;
+  return /(?:^|\/)rest\/v1\/[^/]+/.test(n) ? n : null;
 }
 
 // A wildcard over one of these would authorise strangers' apps. Short offline list, not the full Public Suffix List.
@@ -86,4 +97,9 @@ const CC_SECOND_LEVEL = /^(?:ac|co|com|edu|go|gob|gov|gv|ltd|mil|ne|net|nom|or|o
 
 export function isMultiTenantBase(base: string): boolean {
   return MULTI_TENANT_BASES.has(base) || CC_SECOND_LEVEL.test(base);
+}
+
+/** A shared hosting domain itself (`vercel.app`), as opposed to one app on it (`my-app.vercel.app`). */
+export function isSharedHostingApex(host: string): boolean {
+  return MULTI_TENANT_BASES.has(host);
 }

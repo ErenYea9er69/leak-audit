@@ -20,7 +20,7 @@ export function resp(over: Partial<GuardResponse> = {}): GuardResponse {
     url: "https://abcdefghijklmnopqrst.supabase.co/rest/v1/profiles?limit=2",
     status: 200,
     headers: { "content-type": "application/json" },
-    body: JSON.stringify([{ id: 1, note: "hello" }]),
+    body: JSON.stringify([{ id: 1, title: "hello" }]),
     truncated: false,
     ...over,
   };

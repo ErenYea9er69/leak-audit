@@ -165,3 +165,20 @@ test("findDuplicateKey finds repeats at any depth and ignores look-alikes inside
   assert.equal(findDuplicateKey('{"a":{"x":1},"b":{"x":1}}'), null); // same key in sibling objects is fine
   assert.equal(findDuplicateKey('{"n":-1.5e3,"t":true,"z":null,"s":" "}'), null);
 });
+
+test("a canary table must be named canary_*, so a typo cannot make a real table writable", () => {
+  for (const name of ["profiles", "users", "notes", "canary", "mycanary_notes", "Canary_notes", "canary_", "_canary_x", "canary_" + "a".repeat(60)]) {
+    assert.throws(() => parseScope(scopeObject({ canary_tables: [name] })), ScopeInvalidError, name);
+  }
+  for (const name of ["canary_notes", "canary_2", "canary_a_b_c"]) {
+    assert.doesNotThrow(() => parseScope(scopeObject({ canary_tables: [name] })), name);
+  }
+});
+
+test("a shared hosting domain itself cannot be a host, one app on it can", () => {
+  const hosts = (h: string[]) => ({ targets: { hosts: h, api_bases: [], supabase_projects: [] }, allowed_actions: ["read"], canary_tables: [] });
+  for (const h of ["vercel.app", "lovable.app", "github.io", "pages.dev", "netlify.app", "supabase.co"]) {
+    assert.throws(() => parseScope(scopeObject(hosts([h]))), ScopeInvalidError, h);
+  }
+  assert.doesNotThrow(() => parseScope(scopeObject(hosts(["my-app.vercel.app", "acme.lovable.app", "app.acme-studio.example"]))));
+});

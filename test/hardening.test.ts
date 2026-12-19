@@ -100,7 +100,8 @@ test("a schema header cannot move a canary write to another schema", async () =>
   const { guard, env } = makeGuard();
   for (const h of ["Content-Profile", "Accept-Profile", "content-profile"]) {
     for (const method of ["POST", "PATCH", "DELETE"]) {
-      await assert.rejects(guard.request({ method, url: CANARY, body: "{}", headers: { [h]: "private" } }), InvalidRequestError, `${method} ${h}`);
+      const url = method === "POST" ? CANARY : `${CANARY}?id=eq.1`; // PATCH and DELETE need a row filter
+      await assert.rejects(guard.request({ method, url, body: "{}", headers: { [h]: "private" } }), InvalidRequestError, `${method} ${h}`);
     }
   }
   assert.equal(env.calls.length, 0);

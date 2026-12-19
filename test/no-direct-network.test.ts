@@ -16,7 +16,7 @@ const NETWORK_MODULES = new Set([
   "cluster", "vm", "inspector", "undici", "axios", "node-fetch", "got", "ws", "superagent", "request",
 ]);
 // Each of these may be imported by exactly one file. guard.ts never imports a network module itself.
-const MODULE_OWNERS: Record<string, string[]> = { "dns/promises": ["resolve.ts"], net: ["resolve.ts"] };
+const MODULE_OWNERS: Record<string, string[]> = { "dns/promises": ["resolve.ts"], net: ["resolve.ts"], https: ["pinned.ts"], dns: ["pinned.ts"] };
 const BANNED_IDENTIFIERS = new Set(["XMLHttpRequest", "WebSocket", "EventSource", "Worker", "SharedWorker", "eval", "Function"]);
 
 function sourceFiles(dir: string): string[] {
@@ -80,9 +80,19 @@ test("only src/guard.ts names fetch, and no file imports a network module it doe
   assert.deepEqual(problems, []);
 });
 
-test("guard.ts reaches the network only through the injected transport", () => {
+test("guard.ts reaches the network only through the injected transport, or the pinned one by default", () => {
   const r = inspect(join(SRC, "guard.ts"));
-  assert.equal(r.fetchIdentifiers, 2); // `typeof fetch` in GuardOptions and the default transport
+  assert.equal(r.fetchIdentifiers, 2); // `typeof fetch` in GuardOptions and in the cast of the default transport
+  const code = readFileSync(join(SRC, "guard.ts"), "utf8");
+  assert.match(code, /opts\.transport \?\? \(createPinnedTransport\(\) as typeof fetch\)/);
+  assert.doesNotMatch(code, /globalThis\.fetch/, "the default must not be the plain global fetch: it resolves DNS again after the check");
+});
+
+test("pinned.ts is the only file that opens connections, and never follows a redirect or reuses a socket", () => {
+  const code = readFileSync(join(SRC, "pinned.ts"), "utf8");
+  assert.match(code, /agent: false/);
+  assert.doesNotMatch(code, /\bfollowRedirects\b|\bmaxRedirects\b|keepAlive/);
+  assert.match(code, /lookup: lookup as RequestOptions\["lookup"\]/, "the address check has to sit in the connection's own lookup");
 });
 
 test("the scanner itself catches what it is meant to catch", () => {

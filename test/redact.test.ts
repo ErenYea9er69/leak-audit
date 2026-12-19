@@ -183,6 +183,78 @@ const CASES: Record<string, Case> = {
     hit: [["Thanks Jane Doe!", "Jane"], ["jane doe wrote", "jane"]],
     miss: ["Jane Doeson", "aJane Doe", "Jane  Doe"],
   },
+  iban: {
+    run: (s) => only("iban", s),
+    hit: [
+      ["pay DE89 3704 0044 0532 0130 00 now", "3704 0044"],
+      ["GB82WEST12345698765432", "WEST1234"],
+      ["TN59 1000 6035 1835 9847 8831", "6035 1835"],
+      ["fr14 2004 1010 0505 0001 3m02 606", "2004 1010"],
+    ],
+    miss: ["AB12 CDEF GHIJ KLMN", "DE89 3704 0044 0532 0130 01", "reference ABCD1234", "XY99 0000 0000 0000 0000 0000", "see GB82 WEST"],
+  },
+  card: {
+    run: (s) => only("card", s),
+    hit: [
+      ["card 4111 1111 1111 1111 ok", "4111 1111"],
+      ["4111-1111-1111-1111", "1111-1111"],
+      ["5500005555555559", "55000055"],
+      ["Amex 3782 822463 10005", "822463"],
+      ["pay 4111111111111111 25 items", "4111111111111111"],
+      ["2223000048400011", "22230000"],
+    ],
+    miss: [
+      "4111 1111 1111 1112", // fails Luhn
+      "1734567890123", // epoch milliseconds start with 1
+      "1812345678901234567", // snowflake id
+      "12345678901234567890", // 20 digits: a longer number is not cut into a card
+      "4111 1111 1111 111",
+      "2026-12-19 10:30:45",
+      "4111 1111-1111 1111", // mixed separators
+    ],
+  },
+  ssn: {
+    run: (s) => only("ssn", s),
+    hit: [["ssn 123-45-6789 end", "6789"], ["078-05-1120", "1120"]],
+    miss: ["000-12-3456", "666-12-3456", "900-12-3456", "123-00-6789", "123-45-0000", "2026-12-19", "1234-56-7890", "123-45-67890"],
+  },
+  ipv4: {
+    run: (s) => only("ipv4", s),
+    hit: [["from 203.0.113.45 today", "203.0.113.45"], ["10.0.0.1", "10.0.0.1"], ["ip=255.255.255.255;", "255.255.255"]],
+    miss: ["version 1.2.3.4.5", "Chrome/120.0.6099.109", "256.1.1.1", "1.2.3", "3.14.15.926", "10.0.0.1.5", "1..2.3.4"],
+  },
+  ipv6: {
+    run: (s) => only("ipv6", s),
+    hit: [
+      ["addr 2a01:4f8:c17:abcd::1 ok", "c17:abcd"],
+      ["2001:0db8:85a3:0000:0000:8a2e:0370:7334", "85a3"],
+      ["fe80::1ff:fe23:4567:890a", "4567"],
+    ],
+    miss: ["12:30:45", "std::string", "aa:bb:cc:dd:ee:ff", "::1", "1::", "10:15:30:45", "a::b", "dead:beef", "1:2:3:4:5:6:7:8:9"],
+  },
+  key_card: {
+    run: viaJson,
+    hit: [['{"card_number":"4111111111111111","cvv":"123","pan":"x91","cc":"x92"}', "x9"], ['{"Card No":"k77"}', "k77"]],
+    miss: ['{"card_last4":"1111","card_type":"visa","cardholder_country":"TN","cardinal":1,"cc_enabled":true,"accounts":3}'],
+  },
+  key_iban: {
+    run: viaJson,
+    hit: [['{"iban":"x11","bank_account":"x12","accountNumber":"x13","routing_number":"x14"}', "x1"]],
+    miss: ['{"ibans_count":2,"bank_name":"X","accounting":"on","account_type":"checking"}'],
+  },
+  key_ip: {
+    run: viaJson,
+    hit: [['{"ip":"x21","last_login_ip":"x22","ip_address":"x23","x-forwarded-for":"x24","clientIp":"x25"}', "x2"]],
+    miss: ['{"ipsum":"lorem","tip":5,"skip":1,"ship_date":"2026-01-01","zip_code_count":1,"description":"x"}'],
+  },
+  key_pii: {
+    run: viaJson,
+    hit: [
+      ['{"ssn":"sv1","date_of_birth":"sv2","street":"sv3","zip":"sv4","lat":1.5,"bio":"sv5","notes":["sv6"],"passport_number":"sv7","diagnosis":"sv8"}', "sv"],
+      ['{"address":{"line1":"sv9","city":"sv10"},"Postal Code":"sv11","religion":"sv12","salary":85000}', "sv"],
+    ],
+    miss: ['{"address_verified":true,"zipped":false,"notes_count":3,"lateral":"x","bionic":"y","aboutus":"u","racer":"z","latest":"2026","message":"permission denied","hint":null}'],
+  },
 };
 
 test("every pattern has a positive case and a near-miss, and nothing is untested", () => {
@@ -234,8 +306,8 @@ test("a redirect target in a Location header is masked like any other URL", () =
 });
 
 test("JSON: keys decide, values are checked too, and a key called __proto__ stays a key", () => {
-  const out = R.json(JSON.parse('{"__proto__":{"email":"a@b.co"},"rows":[{"user_id":"u1","note":"mail bob@example.com"}]}')) as Record<string, unknown>;
-  assert.equal(JSON.stringify(out), '{"__proto__":{"email":"[email]"},"rows":[{"user_id":"[id]","note":"mail [email]"}]}');
+  const out = R.json(JSON.parse('{"__proto__":{"email":"a@b.co"},"rows":[{"user_id":"u1","title":"mail bob@example.com"}]}')) as Record<string, unknown>;
+  assert.equal(JSON.stringify(out), '{"__proto__":{"email":"[email]"},"rows":[{"user_id":"[id]","title":"mail [email]"}]}');
   assert.equal(({} as Record<string, unknown>)["email"], undefined);
   assert.equal(Object.getPrototypeOf(out), null);
 });
@@ -342,5 +414,72 @@ test("hostile 5 MiB inputs finish in linear time (no catastrophic backtracking)"
     R.text(input);
     const ms = Number(process.hrtime.bigint() - start) / 1e6;
     assert.ok(ms < 8000, `${name} took ${Math.round(ms)} ms`);
+  }
+});
+
+// A realistic row, one field per class of personal data. Nothing in `LEAKS` may survive into the sample.
+const ROW = {
+  id: 7, email: "a@b.example", full_name: "Sarah Connor",
+  card_number: "4111 1111 1111 1111", card: "4111111111111111", pan: "5500005555555559",
+  iban: "DE89 3704 0044 0532 0130 00", last_ip: "203.0.113.45", ipv6: "2a01:4f8:c17:abcd::1",
+  dob: "1990-04-12", ssn: "123-45-6789", national_id: "08123456", cin: "08123456", passport: "X1234567",
+  address: "12 Rue de Paris, 75001 Paris", zip: "75001", lat: 36.8065, lng: 10.1815, location: { latitude: 36.8065, longitude: 10.1815 },
+  bio: "Hi, I'm Sarah and I live in Tunis, call 20 123 456", notes: "patient Ahmed Ben Ali has diabetes", diagnosis: "type 2 diabetes",
+  message: "my iban is DE89370400440532013000 and my card 4111-1111-1111-1111 from 198.51.100.7",
+  contact: "+216 20 123 456", salary: 85000, handle: "@sconnor", health_condition: "HIV",
+};
+const LEAKS = [
+  "4111", "5500005555", "3704", "203.0.113.45", "2a01:4f8", "1990-04-12", "123-45-6789", "08123456", "X1234567", "Rue de Paris", "75001",
+  "36.8065", "10.1815", "Sarah", "Tunis", "20 123 456", "Ahmed", "diabetes", "DE89370400440532013000", "198.51.100.7", "216 20", "85000", "sconnor", "HIV",
+];
+
+test("one row with every class of personal data: none of it reaches the masked sample", () => {
+  const out = JSON.stringify(R.json(ROW));
+  for (const leak of LEAKS) assert.ok(!out.includes(leak), `${leak} survived in ${out}`);
+  assert.equal(R.json(R.json(ROW)) !== undefined && JSON.stringify(R.json(R.json(ROW))), out, "a second pass changes nothing");
+});
+
+test("the same row through the ledger: counts per kind are recorded and no byte of the data is on disk", async () => {
+  const { openLedger, resp, tmp, allBytes } = await import("./evidence-helpers.js");
+  const { dir, done } = tmp();
+  try {
+    const l = openLedger(dir);
+    const line = l.record(resp({ body: JSON.stringify([ROW, ROW]) }));
+    assert.equal(line.rows, 2);
+    for (const kind of ["card", "iban", "ip", "pii"] as const) assert.ok((line.redactions[kind] ?? 0) >= 1, `no ${kind} redaction counted`);
+    const disk = allBytes(dir);
+    for (const leak of LEAKS) assert.ok(!disk.includes(leak), `${leak} is on disk`);
+    assert.equal(l.verify().ok, true);
+  } finally { done(); }
+});
+
+test("look-alikes of the new shapes are left alone in running text", () => {
+  for (const same of [
+    "at 12:30:45 UTC", "std::string and std::vector", "Chrome/120.0.6099.109 Safari/537.36", "build 1.2.3.4.5", "ts 1734567890123",
+    "id 1812345678901234567", "mac aa:bb:cc:dd:ee:ff", "AB12 CDEF GHIJ KLMN", "2026-12-19", "order 12345678901234567890",
+  ]) {
+    assert.equal(R.text(same), same, same);
+  }
+});
+
+test("the new masks are idempotent: masking masked text changes nothing, in text, URLs and JSON", () => {
+  for (const x of [
+    "card 4111 1111 1111 1111 and DE89 3704 0044 0532 0130 00 from 10.0.0.1 / 2a01:4f8:c17:abcd::1, ssn 123-45-6789",
+    "[card][iban][ip][pii]", "ip=[ip] card=[card]", "token=4111111111111111",
+  ]) {
+    const once = R.text(x);
+    assert.equal(R.text(once), once, x);
+  }
+  const u = R.url("https://h.example/x?ip=eq.10.0.0.1&address=eq.12+Rue&iban=eq.DE89370400440532013000&card=4111111111111111&limit=2");
+  assert.equal(u, "https://h.example/x?ip=eq.[ip]&address=eq.[pii]&iban=eq.[iban]&card=[card]&limit=2");
+  assert.equal(R.url(u), u);
+});
+
+test("5 MiB of input aimed at the new patterns still finishes in a few seconds", () => {
+  const rep = (s: string): string => s.repeat(Math.ceil((5 * 1024 * 1024) / s.length));
+  for (const unit of ["AB12 AB12 AB12 AB12 ", "4111 1111 1111 111 ", "a:a:a:", "1.1.1.1 ", "123-45-678-", "fe80::1 "]) {
+    const t = Date.now();
+    R.text(rep(unit));
+    assert.ok(Date.now() - t < 8000, `${unit.trim()} took ${Date.now() - t} ms`);
   }
 });

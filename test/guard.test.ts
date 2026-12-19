@@ -255,3 +255,58 @@ test("responses are capped so the guard never holds a bulk download", async () =
   assert.equal(res.body.length, 5 * 1024 * 1024);
   assert.ok(REF.length === 20);
 });
+
+test("a table read needs limit<=3 wherever the PostgREST path sits: behind a proxy prefix too", async () => {
+  const { guard, env } = makeGuard();
+  const unbounded = [
+    "https://api.acme-studio.example/v1/rest/v1/users",
+    "https://api.acme-studio.example/v1/rest/v1/users?select=*",
+    "https://app.acme-studio.example/api/supabase/rest/v1/users",
+    "https://app.acme-studio.example/%72est/v1/users",
+    "https://app.acme-studio.example/x/REST/v1/users?select=id",
+  ];
+  for (const url of unbounded) {
+    await assert.rejects(guard.request({ url }), (e) => e instanceof LimitViolationError && e.exitCode === 23, url);
+  }
+  assert.equal(env.calls.length, 0);
+  await assert.rejects(guard.request({ url: "https://app.acme-studio.example/api/supabase/rest/v1/users?limit=50" }), LimitViolationError);
+  await assert.rejects(guard.request({ url: "https://app.acme-studio.example/api/supabase/rest/v1/users?limit=2&select=*,orders(*)" }), LimitViolationError);
+  // positive control: the same paths with a bound go through
+  await guard.request({ url: "https://app.acme-studio.example/api/supabase/rest/v1/users?limit=2" });
+  await guard.request({ url: "https://api.acme-studio.example/v1/rest/v1/users?limit=3&select=id,orders(id)&orders.limit=2" });
+  // a path that merely looks similar is not a table read
+  await guard.request({ url: "https://app.acme-studio.example/api/forest/v1/users" });
+  await guard.request({ url: "https://app.acme-studio.example/rest/v2/users" });
+  assert.equal(env.calls.length, 4);
+});
+
+test("PATCH and DELETE on a canary table need a row filter; select, order and limit do not count as one", async () => {
+  const { guard, env } = makeGuard();
+  const table = `${PROJECT}/rest/v1/canary_notes`;
+  for (const method of ["PATCH", "DELETE", "patch"]) {
+    for (const query of ["", "?select=*", "?limit=1", "?order=id.asc&offset=0&select=id", "?on_conflict=id&columns=a", "?apikey=k"]) {
+      await assert.rejects(
+        guard.request({ method, url: table + query, body: method.toUpperCase() === "DELETE" ? undefined : "{}" }),
+        (e) => e instanceof ActionNotAllowedError && /row filter/.test(e.message),
+        `${method} ${query}`,
+      );
+    }
+  }
+  assert.equal(env.calls.length, 0);
+  // positive control: any column filter is enough; POST and PUT are not filtered writes
+  await guard.request({ method: "PATCH", url: `${table}?id=eq.1`, body: "{}" });
+  await guard.request({ method: "DELETE", url: `${table}?or=(id.eq.1,id.eq.2)` });
+  await guard.request({ method: "POST", url: table, body: "[]" });
+  assert.deepEqual(env.calls.map((c) => c.method), ["PATCH", "DELETE", "POST"]);
+});
+
+test("more platform hosts are never touched: other Supabase domains, identity providers, payment processors", async () => {
+  const { guard, env } = makeGuard({ targets: { hosts: ["app.acme-studio.example"], api_bases: [], supabase_projects: [REF] } });
+  for (const url of [
+    "https://abcdefghijklmnopqrst.supabase.io/rest/v1/x?limit=1", "https://supabase.green/", "https://acme.okta.com/api/v1/users", "https://acme.clerk.accounts.dev/v1/client",
+    "https://api.clerk.com/v1/users", "https://api.paddle.com/", "https://api.lemonsqueezy.com/v1/orders", "https://checkout.adyen.com/", "https://api.razorpay.com/v1/payments",
+  ]) {
+    await assert.rejects(guard.request({ url }), PlatformBlockedError, url);
+  }
+  assert.equal(env.calls.length, 0);
+});

@@ -38,6 +38,9 @@ import { assertValidated, engagementId, scopeSource, type Scope } from "./scope.
 
 const MAX_BODY_BYTES = 5 * 1024 * 1024; // the guard's own response cap
 const MAX_HEADERS = 500;
+// What a failure line holds when the refused request's URL cannot be stored (not https, not parseable, too long). The
+// guard refuses exactly those, so the ledger has to be able to say "a request like that was refused" without the text.
+const UNSTORED_URL = "[unparseable url]";
 
 // The built-in redactor is also the floor. A redactor passed in can add masking (extra terms) but cannot let through
 // anything this one would have masked: every string headed for disk is checked against it.
@@ -59,6 +62,11 @@ export interface LedgerOptions {
   dir?: string;
   /** Adds masking (for example extra names). Cannot weaken the built-in redactor. */
   redactor?: Redactor;
+  /**
+   * "mask" (default): free-text strings in the stored sample become `[text:N]`; only mask tags, dates and the error
+   * fields of an error body stay readable. "keep": strings are stored after the redactor has masked what it recognises.
+   */
+  freeText?: "mask" | "keep";
   now?: () => number;
   /** Test seam: the one function that puts bytes on disk. Lets a test die halfway through a write. */
   write?: (fd: number, data: Uint8Array) => number;
@@ -123,7 +131,7 @@ function correlation(id: string | undefined): string {
   return corr;
 }
 
-function build(res: unknown, correlationId: string | undefined, redactor: Redactor): Built {
+function build(res: unknown, correlationId: string | undefined, redactor: Redactor, freeText: "mask" | "keep"): Built {
   const corr = correlation(correlationId);
   try {
     const parsed = ResponseSchema.safeParse(res);
@@ -139,7 +147,8 @@ function build(res: unknown, correlationId: string | undefined, redactor: Redact
     const url = redactor.url(r.url, tally);
     const h = redactor.headers(r.headers, tally);
     const contentType = Object.entries(r.headers).find(([k]) => k.toLowerCase() === "content-type")?.[1];
-    const body = minimizeBody(r.body, contentType, redactor, tally);
+    // Error and redirect bodies keep a text excerpt (a server message); a 200 body is data, so it keeps only its length.
+    const body = minimizeBody(r.body, contentType, redactor, tally, { freeText, keepExcerpt: r.status >= 300 });
     assertClean({ url, headers: h.headers, droppedHeaders: h.dropped, body }, redactor);
 
     const bodySha256 = sha256(r.body);
@@ -303,7 +312,7 @@ export function createLedger(scope: Scope, opts: LedgerOptions = {}): Ledger {
         },
       };
       return fn(tx);
-    });
+    }, "ledger");
   }
 
   transact((tx) => {
@@ -320,7 +329,7 @@ export function createLedger(scope: Scope, opts: LedgerOptions = {}): Ledger {
     dir,
     path: ledgerPath,
     record(res: GuardResponse, o: RecordOptions = {}): RequestLine {
-      const built = build(res, o.correlationId, redactor); // all redaction happens here, in memory, before any disk access
+      const built = build(res, o.correlationId, redactor, opts.freeText ?? "mask"); // all redaction happens here, in memory, before any disk access
       return transact((tx) => {
         tx.recover();
         const seq = tx.state.nextSeq;
@@ -336,7 +345,12 @@ export function createLedger(scope: Scope, opts: LedgerOptions = {}): Ledger {
       const corr = correlation(o.correlationId);
       let url: string;
       try {
-        url = redactor.url(String(req?.url ?? ""));
+        try {
+          url = redactor.url(String(req?.url ?? ""));
+        } catch (e) {
+          if (!(e instanceof RedactionError)) throw e;
+          url = UNSTORED_URL;
+        }
         assertClean({ url }, redactor);
       } catch (e) {
         if (e instanceof StrangerTestError) throw e;

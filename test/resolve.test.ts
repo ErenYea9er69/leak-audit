@@ -24,3 +24,17 @@ test("anything that is not an IP address is refused", () => {
     assert.equal(isPublicAddress(a), false, a);
   }
 });
+
+test("IPv4-compatible, IPv4-translated, site-local and new documentation IPv6 ranges are refused", () => {
+  for (const a of ["::127.0.0.1", "::7f00:1", "::a9fe:a9fe", "0:0:0:0:0:0:7f00:1", "::ffff:0:7f00:1", "fec0::1", "feff::1", "3fff::1", "3fff:fff::1"]) {
+    assert.equal(isPublicAddress(a), false, a);
+  }
+  // positive controls next to the new ranges
+  for (const a of ["2606:4700:4700::1111", "2a00:1450:4001:81b::200e", "::ffff:8.8.8.8", "::ffff:0808:0808"]) assert.equal(isPublicAddress(a), true, a);
+});
+
+test("IPv4 with leading zeros is refused: some stacks read it as octal", () => {
+  for (const a of ["010.0.0.1", "0177.0.0.1", "01.2.3.4", "8.8.8.08", "008.8.8.8"]) assert.equal(isPublicAddress(a), false, a);
+  assert.equal(isPublicAddress("8.8.8.8"), true);
+  assert.equal(isPublicAddress("1.0.0.1"), true);
+});

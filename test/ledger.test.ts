@@ -78,7 +78,7 @@ test("a secret in a URL query, a header or a body is on no file anywhere under t
     ];
     const rows = Array.from({ length: 1000 }, (_, i) => ({
       id: i, email: i === 0 ? "victim@example.com" : `u${i}@example.com`, password: "hunter2hunter2", full_name: "Victim Person",
-      note: "call +216 20 123 456", ref: "550e8400-e29b-41d4-a716-446655440000",
+      title: "call +216 20 123 456", ref: "550e8400-e29b-41d4-a716-446655440000",
     }));
     l.record(resp({
       url: `https://abcdefghijklmnopqrst.supabase.co/rest/v1/profiles/98765432?limit=2&apikey=SECRETKEY1234567890&access_token=${JWT}&email=eq.victim%40example.com`,
@@ -120,7 +120,8 @@ test("if redaction fails or throws, nothing is written: not a line, not a captur
     // A redactor that does nothing cannot get past the built-in check that every stored string is already masked.
     const identity: Redactor = { text: (s) => s, url: (s) => s, json: (v) => v, headers: (h) => ({ headers: { ...h }, dropped: [] }) };
     assert.throws(() => openLedger(dir, { redactor: identity }).record(resp({ url: "https://abcdefghijklmnopqrst.supabase.co/rest/v1/p?limit=1&apikey=LEAK123456" })), RedactionError);
-    assert.throws(() => openLedger(dir, { redactor: identity }).record(resp({ body: '[{"note":"mail bob@example.com"}]' })), RedactionError);
+    assert.throws(() => openLedger(dir, { redactor: identity, freeText: "keep" }).record(resp({ body: '[{"title":"mail bob@example.com"}]' })), RedactionError);
+
 
     let deep = "1";
     for (let i = 0; i < 100; i++) deep = `{"a":${deep}}`;
@@ -398,7 +399,7 @@ test("people named in the scope file are masked in free text without being told 
   const { dir, done } = tmp();
   try {
     const scope = scopeObject() as { authorization: { owner_name: string }; emergency_contact: { name: string } };
-    const l = createLedger(parseScope(scopeObject()), { dir });
+    const l = createLedger(parseScope(scopeObject()), { dir, freeText: "keep" });
     l.record(resp({ headers: { "content-type": "text/plain" }, body: `ticket from ${scope.emergency_contact.name} about ${scope.authorization.owner_name}` }));
     const disk = allBytes(dir);
     assert.ok(!disk.includes(scope.emergency_contact.name) && !disk.includes(scope.authorization.owner_name));
@@ -428,8 +429,14 @@ test("a request with no response is recorded too, so the ledger matches the guar
     assert.equal(l.verify().ok, true);
     assert.ok(!allBytes(dir).includes("SECRETKEY1234567890"));
     assert.equal(env.calls.length, sentAfterOne, "recording a failure sends nothing");
+    // A request refused for its URL (not https, unparseable, too long) is still a request: it is recorded, without its text.
+    for (const url of ["not a url SECRETKEY1234567890", "ftp://h.example/x", `https://h.example/${"a".repeat(9000)}`]) {
+      const u = l.recordFailure({ url }, denial, { correlationId: "deny-url" });
+      assert.equal(u.url, "[unparseable url]", url.slice(0, 20));
+    }
+    assert.ok(!allBytes(dir).includes("SECRETKEY1234567890"));
+    assert.equal(l.verify().ok, true);
     const before = snapshot(dir);
-    assert.throws(() => l.recordFailure({ url: "not a url" }, null), RedactionError);
     assert.throws(() => l.recordFailure({ url: "https://h.example/x" }, null, { correlationId: "a@b.com" }), UsageError);
     assert.equal(snapshot(dir), before);
   } finally { done(); }
@@ -495,5 +502,38 @@ test("lock: a live owner is not robbed of its lock, a long-forgotten one is, and
     age(2);
     l.record(resp({ requestId: 4 }));
     assert.equal(l.verify().ok, true);
+  } finally { done(); }
+});
+
+test("by default a 200 response stores no free text at all, and a 403 keeps a masked server message", () => {
+  const { dir, done } = tmp();
+  try {
+    const l = openLedger(dir);
+    l.record(resp({ body: JSON.stringify([{ id: 1, display: "Sarah Connor from Tunis", memo: "owes Ahmed 300 dinars" }]) }));
+    l.record(resp({ status: 403, headers: { "content-type": "text/html" }, body: "<html>Access denied for alice@example.com</html>" }));
+    l.record(resp({ status: 200, headers: { "content-type": "text/csv" }, body: "name\nSarah Connor\n" }));
+    const disk = allBytes(dir);
+    for (const leak of ["Sarah", "Tunis", "Ahmed", "dinars"]) assert.ok(!disk.includes(leak), `${leak} is on disk`);
+    assert.ok(disk.includes("Access denied for [email]"), "the error page text is kept, masked");
+    assert.ok(disk.includes("[text:23]"));
+    assert.equal(l.verify().ok, true);
+  } finally { done(); }
+});
+
+test('freeText: "keep" stores strings after masking, for an operator who accepts that', () => {
+  const { dir, done } = tmp();
+  try {
+    openLedger(dir, { freeText: "keep" }).record(resp({ body: JSON.stringify([{ id: 1, display: "plain words" }]) }));
+    assert.ok(allBytes(dir).includes("plain words"));
+  } finally { done(); }
+});
+
+test("in the default mode free text is never stored, so even a redactor that masks nothing has nothing to leak in a sample", () => {
+  const { dir, done } = tmp();
+  try {
+    const identity: Redactor = { text: (s) => s, url: (s) => s, json: (v) => v, headers: (h) => ({ headers: { ...h }, dropped: [] }) };
+    const line = openLedger(dir, { redactor: identity }).record(resp({ body: '[{"title":"mail bob@example.com"}]' }));
+    assert.equal(line.type, "request");
+    assert.ok(!allBytes(dir).includes("bob@example.com"));
   } finally { done(); }
 });

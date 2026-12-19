@@ -4,7 +4,7 @@ import { RedactionError, UsageError } from "./errors.js";
 // Two layers: patterns that recognise a value by its shape (email, JWT, UUID...), and rules that recognise it by the
 // name it sits under (`password`, `user_id`, `apikey=`). Free-text names cannot be recognised by shape; see README.
 
-export const KINDS = ["email", "phone", "jwt", "token", "secret", "id", "name"] as const;
+export const KINDS = ["email", "phone", "jwt", "token", "secret", "id", "name", "card", "iban", "ip", "pii"] as const;
 export type Kind = (typeof KINDS)[number];
 export type Tally = Partial<Record<Kind, number>>;
 
@@ -16,9 +16,15 @@ export const MASKS: Readonly<Record<Kind, string>> = {
   secret: "[secret]",
   id: "[id]",
   name: "[name]",
+  card: "[card]",
+  iban: "[iban]",
+  ip: "[ip]",
+  pii: "[pii]",
 };
-const MASK_TAG = /^\[(?:email|phone|jwt|token|secret|id|name)\]$/;
-const TAG_AT = /^\[(?:email|phone|jwt|token|secret|id|name)\]/;
+// Built from KINDS so a new kind cannot be forgotten here, which would make a second pass mask a mask.
+const TAGS = KINDS.join("|");
+const MASK_TAG = new RegExp(`^\\[(?:${TAGS})\\]$`);
+const TAG_AT = new RegExp(`^\\[(?:${TAGS})\\]`);
 
 const MAX_DEPTH = 40;
 const MAX_NODES = 200_000;
@@ -46,6 +52,56 @@ interface Rule {
 
 const hasDigit = (s: string): boolean => /\d/.test(s);
 const hasLetter = (s: string): boolean => /[A-Za-z]/.test(s);
+
+/** Luhn checksum over the digits of `s`. A random 16-digit number passes one time in ten, a real card always does. */
+function luhn(s: string): boolean {
+  const digits = s.replace(/\D/g, "");
+  let sum = 0;
+  for (let i = 0; i < digits.length; i++) {
+    let d = digits.charCodeAt(digits.length - 1 - i) - 48;
+    if (i % 2 === 1) {
+      d *= 2;
+      if (d > 9) d -= 9;
+    }
+    sum += d;
+  }
+  return sum % 10 === 0;
+}
+
+/** 13-19 digits, first digit 2-6 (Visa, Mastercard, Amex, Discover, UnionPay, Mir...), Luhn. Epoch milliseconds and snowflake ids start with 1. */
+function isCardNumber(s: string): boolean {
+  const digits = s.replace(/\D/g, "");
+  return digits.length >= 13 && digits.length <= 19 && /^[2-6]/.test(digits) && luhn(digits);
+}
+
+/** ISO 13616 mod-97 check. Keeps `AB12 CDEF GHIJ KLMN` and similar from being taken for an account number. */
+function isIban(s: string): boolean {
+  const t = s.replace(/ /g, "").toUpperCase();
+  if (t.length < 15 || t.length > 34 || !/^[A-Z]{2}\d{2}[A-Z0-9]+$/.test(t)) return false;
+  let rem = 0;
+  for (const ch of t.slice(4) + t.slice(0, 4)) {
+    const v = ch >= "A" ? ch.charCodeAt(0) - 55 : ch.charCodeAt(0) - 48; // A=10 ... Z=35
+    rem = (rem * (v > 9 ? 100 : 10) + v) % 97;
+  }
+  return rem === 1;
+}
+
+/** Structure check for an IPv6 address found by a loose pattern. Times (12:30:45), MACs and `std::string` fail it. */
+function isIpv6(s: string): boolean {
+  if (!/^[0-9a-f:]+$/i.test(s) || s.includes(":::")) return false;
+  if ((s.match(/[0-9a-f]/gi) ?? []).length < 3) return false;
+  const halves = s.split("::");
+  if (halves.length > 2) return false;
+  const groups = (h: string): string[] => (h === "" ? [] : h.split(":"));
+  const ok = (g: string[]): boolean => g.every((x) => /^[0-9a-f]{1,4}$/i.test(x));
+  if (halves.length === 1) {
+    const g = groups(s);
+    return g.length === 8 && ok(g);
+  }
+  const left = groups(halves[0] ?? "");
+  const right = groups(halves[1] ?? "");
+  return left.length + right.length <= 7 && ok(left) && ok(right);
+}
 
 export const TEXT_RULES: readonly Rule[] = [
   {
@@ -120,6 +176,41 @@ export const TEXT_RULES: readonly Rule[] = [
     re: /(?<![\d.-])\(?\d{3}\)?[ .-]\d{3}[ .-]\d{4}(?![\d-])/g,
   },
   {
+    name: "iban",
+    kind: "iban",
+    // DE89 3704 0044 0532 0130 00, or the same without spaces. The mod-97 check decides; the pattern only finds candidates.
+    re: /(?<![A-Za-z0-9])[A-Z]{2}\d{2}(?: ?[A-Z0-9]{4}){2,7}(?: ?[A-Z0-9]{1,3})?(?![A-Za-z0-9])/gi,
+    mask: (m) => (isIban(m) ? MASKS.iban : null),
+  },
+  {
+    name: "card",
+    kind: "card",
+    // 4111 1111 1111 1111, 4111-1111-1111-1111, Amex 3782 822463 10005, or one unbroken run of 13-19 digits.
+    // Whole runs only, so "4111111111111111" inside a longer number is not cut out of it. Luhn decides.
+    re: /(?<!\d)(?:\d{4}([ -])\d{4}\1\d{4}\1\d{4}|\d{4}([ -])\d{6}\2\d{4,5}|\d{13,19})(?!\d)/g,
+    mask: (m) => (isCardNumber(m) ? MASKS.card : null),
+  },
+  {
+    name: "ssn",
+    kind: "pii",
+    // US social security number, 123-45-6789, without the area numbers that are never issued.
+    re: /(?<![\d-])(?!000|666|9\d\d)\d{3}-(?!00)\d{2}-(?!0000)\d{4}(?![\d-])/g,
+  },
+  {
+    name: "ipv4",
+    kind: "ip",
+    // Four octets of 0-255. A fifth group (1.2.3.4.5, a version string) or a longer first group is not an address.
+    re: /(?<![\d.])(?:(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)\.){3}(?:25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(?!\d|\.\d)/g,
+  },
+  {
+    name: "ipv6",
+    kind: "ip",
+    // A run of hex digits and colons is only a candidate; isIpv6() decides. Starts are pinned by the lookbehind, so a
+    // long hex run costs one attempt, not one per character.
+    re: /(?<![0-9A-Fa-f:.])[0-9A-Fa-f:]{3,45}(?![0-9A-Fa-f:.])/g,
+    mask: (m) => (isIpv6(m) ? MASKS.ip : null),
+  },
+  {
     name: "generic_token",
     kind: "token",
     // A long run of letters and digits with few separators: session ids, hex secrets, random API keys.
@@ -142,6 +233,10 @@ export const PATTERN_NAMES: readonly string[] = [
   "key_secret",
   "key_email",
   "key_phone",
+  "key_card",
+  "key_iban",
+  "key_ip",
+  "key_pii",
   "key_id",
   "key_name",
   "extra_term",
@@ -176,7 +271,32 @@ const PHONE_KEYS = new Set([
 const NAME_KEYS = new Set([
   "name", "fullname", "firstname", "lastname", "middlename", "givenname", "familyname", "surname", "displayname",
   "username", "nickname", "realname", "legalname", "preferredname", "customername", "ownername", "contactname",
-  "authorname", "membername", "fname", "lname",
+  "authorname", "membername", "fname", "lname", "handle", "screenname",
+]);
+// Payment and bank details, network addresses, and personal data that no shape recognises. This is a list of names, so it
+// is only as good as the column names it knows; see "Known limits of Phase 2" in the README.
+const CARD_KEYS = new Set([
+  "cardnumber", "cardno", "cardnum", "creditcard", "creditcardnumber", "ccnumber", "ccnum", "cc", "pan", "cvv", "cvv2", "cvc", "cvc2", "securitycode",
+]);
+const IBAN_KEYS = new Set([
+  "iban", "bankaccount", "bankaccountnumber", "accountnumber", "accountno", "routingnumber", "sortcode", "bban",
+]);
+const IP_KEYS = new Set([
+  "ip", "ipaddress", "ipaddr", "ipv4", "ipv6", "clientip", "remoteip", "userip", "lastip", "signupip", "loginip", "lastloginip", "remoteaddr", "xforwardedfor",
+]);
+const PII_KEYS = new Set([
+  // identity documents and tax numbers
+  "ssn", "socialsecuritynumber", "sin", "nino", "nationalinsurancenumber", "nationalid", "nationalidnumber", "nid", "cin", "idnumber", "idcard", "idcardnumber",
+  "passport", "passportnumber", "passportno", "taxid", "taxnumber", "tin", "drivinglicense", "drivinglicence", "driverlicense", "licensenumber", "licencenumber",
+  "medicalrecordnumber", "mrn", "insurancenumber", "healthid",
+  // where and when a person was born or lives
+  "dob", "birthdate", "dateofbirth", "birthday", "address", "address1", "address2", "addressline1", "addressline2", "streetaddress", "street", "streetname",
+  "housenumber", "zip", "zipcode", "postcode", "postalcode", "latitude", "longitude", "lat", "lng", "lon", "coordinates", "geo", "geolocation", "gps",
+  // health, and special categories
+  "diagnosis", "symptoms", "medication", "medications", "allergies", "prescription", "treatment", "medicalhistory", "healthcondition", "medicalcondition",
+  "ethnicity", "race", "religion", "sexualorientation", "disability", "politicalopinion",
+  // free text a person wrote about themselves or about someone else, and personal income
+  "bio", "biography", "about", "aboutme", "notes", "note", "comment", "comments", "remarks", "salary", "income", "wage",
 ]);
 const ID_FLAT = new Set([
   "id", "ids", "uid", "uuid", "guid", "userid", "ownerid", "tenantid", "orgid", "accountid", "customerid", "deviceid", "profileid", "memberid",
@@ -193,6 +313,10 @@ export function keyKind(raw: string, where: "json" | "query"): Kind | null {
   if ((where === "json" ? JSON_SECRET : QUERY_SECRET).has(n) || SECRET_SUFFIX.test(n)) return "secret";
   if (EMAIL_KEYS.has(n)) return "email";
   if (PHONE_KEYS.has(n)) return "phone";
+  if (CARD_KEYS.has(n)) return "card";
+  if (IBAN_KEYS.has(n)) return "iban";
+  if (IP_KEYS.has(n)) return "ip";
+  if (PII_KEYS.has(n)) return "pii";
   if (isIdKey(raw)) return "id";
   if (NAME_KEYS.has(n)) return "name";
   return null;

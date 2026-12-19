@@ -1,5 +1,6 @@
-import { closeSync, openSync, readFileSync, renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { BudgetExceededError } from "./errors.js";
+import { withFileLock } from "./lock.js";
 
 /**
  * The request budget and the rate cap live here, not in the guard instance, so that a second guard,
@@ -47,45 +48,6 @@ interface UsageState {
   next_slot_at: number;
 }
 
-const LOCK_WAIT_MS = 5_000;
-const LOCK_STALE_MS = 10_000;
-
-function pause(ms: number): void {
-  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
-}
-
-function withLock<T>(lockPath: string, fn: () => T): T {
-  const giveUp = Date.now() + LOCK_WAIT_MS;
-  let fd: number;
-  for (;;) {
-    try {
-      fd = openSync(lockPath, "wx");
-      break;
-    } catch (e) {
-      if ((e as NodeJS.ErrnoException).code !== "EEXIST") {
-        throw new BudgetExceededError(`cannot lock the usage file: ${(e as Error).message}`);
-      }
-      try {
-        if (Date.now() - statSync(lockPath).mtimeMs > LOCK_STALE_MS) unlinkSync(lockPath); // owner crashed
-      } catch {
-        /* the lock vanished between the two calls; just retry */
-      }
-      if (Date.now() > giveUp) throw new BudgetExceededError(`usage file is locked: ${lockPath}`);
-      pause(10);
-    }
-  }
-  try {
-    return fn();
-  } finally {
-    closeSync(fd);
-    try {
-      unlinkSync(lockPath);
-    } catch {
-      /* already gone */
-    }
-  }
-}
-
 function readState(path: string): UsageState | null {
   let raw: string;
   try {
@@ -114,7 +76,7 @@ export function fileBudget(opts: Limits & { path: string; engagement: string }):
   const { path, engagement, max, intervalMs } = opts;
   return {
     reserve(nowMs) {
-      return withLock(`${path}.lock`, () => {
+      return withFileLock(`${path}.lock`, (m) => new BudgetExceededError(m), () => {
         const prev = readState(path);
         const state: UsageState =
           prev !== null && prev.engagement === engagement ? prev : { v: 1, engagement, sent: 0, next_slot_at: 0 };
@@ -129,7 +91,7 @@ export function fileBudget(opts: Limits & { path: string; engagement: string }):
           throw new BudgetExceededError(`cannot record usage in ${path}; refusing to send: ${(e as Error).message}`);
         }
         return { requestId: next.sent, slotAt };
-      });
+      }, "usage file");
     },
     used() {
       const s = readState(path);

@@ -8,9 +8,11 @@ import {
   LimitViolationError,
   OutOfScopeError,
   PlatformBlockedError,
+  StrangerTestError,
   TransportError,
 } from "./errors.js";
 import { hostMatches, isBlockedHost, isBlockedPath, restPath } from "./platform.js";
+import { createPinnedTransport } from "./pinned.js";
 import { isPublicAddress, resolveAll } from "./resolve.js";
 import { assertValidated, assertWindowOpen, engagementId, scopeSource, type Scope } from "./scope.js";
 import { VERSION } from "./version.js";
@@ -37,6 +39,8 @@ const MAX_HEADERS = 30;
 const MAX_HEADER_VALUE = 8192;
 const MAX_BODY_BYTES = 64 * 1024;
 const MAX_LIMIT = 3;
+// PostgREST query parameters that shape a result but do not select rows. Anything else in a query is a column filter.
+const NON_FILTER_PARAMS = new Set(["select", "order", "limit", "offset", "columns", "on_conflict", "apikey"]);
 const MAX_RESPONSE_BYTES = 5 * 1024 * 1024;
 const TIMEOUT_MS = 15_000;
 
@@ -81,6 +85,7 @@ export interface GuardOptions {
   /**
    * Returns every IP a host resolves to. Each request is refused if any address is not public.
    * Default: the OS resolver, used whenever the real network transport is used. Tests that inject a transport skip it.
+   * This is an early, friendly refusal. The check that holds is the one inside the real transport's own connection.
    */
   resolveHost?: (host: string) => Promise<readonly string[]>;
 }
@@ -144,7 +149,8 @@ export function createGuard(scope: Scope, opts: GuardOptions = {}): Guard {
   const now = opts.now ?? Date.now;
   const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
   const realNetwork = opts.transport === undefined;
-  const transport = opts.transport ?? globalThis.fetch;
+  // On the real network the address check happens inside the connection itself (pinned.ts), so DNS cannot change between check and connect.
+  const transport = opts.transport ?? (createPinnedTransport() as typeof fetch);
   if (realNetwork && process.env["NODE_TLS_REJECT_UNAUTHORIZED"] === "0") {
     throw new InvalidRequestError("NODE_TLS_REJECT_UNAUTHORIZED=0 disables certificate checks; evidence from an unverified connection is worthless");
   }
@@ -254,6 +260,10 @@ export function createGuard(scope: Scope, opts: GuardOptions = {}): Guard {
       if (!actions.has("canary_write")) throw new ActionNotAllowedError(`${method} rejected: scope is read-only`);
       if (canaryTable(u) === null) {
         throw new ActionNotAllowedError(`${method} rejected: ${u.pathname} is not a declared canary table`);
+      }
+      // An unfiltered PATCH or DELETE touches every row in the table. Make the caller say which row.
+      if ((method === "PATCH" || method === "DELETE") && ![...u.searchParams.keys()].some((k) => !NON_FILTER_PARAMS.has(k))) {
+        throw new ActionNotAllowedError(`${method} on a canary table needs a row filter such as id=eq.<value>; without one it would change every row`);
       }
       return;
     }
@@ -376,6 +386,7 @@ export function createGuard(scope: Scope, opts: GuardOptions = {}): Guard {
         signal: AbortSignal.timeout(TIMEOUT_MS),
       });
     } catch (cause) {
+      if (cause instanceof StrangerTestError) throw cause; // a refusal made at connect time keeps its own code
       throw new TransportError(`${approved.method} ${safeUrl(target)} failed: ${(cause as Error).message}`);
     }
     let capped: { text: string; truncated: boolean };

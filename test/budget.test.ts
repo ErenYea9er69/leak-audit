@@ -165,3 +165,46 @@ test("memoryBudget is atomic and paces", () => {
   assert.throws(() => b.reserve(10), BudgetExceededError);
   assert.equal(b.used(), 2);
 });
+
+test("a stale lock and a dead breaker's marker are cleared by six racing processes without a double hold", async () => {
+  const { dir, done } = tmp();
+  try {
+    const path = join(dir, "u.json");
+    // The crash scene: the previous run died holding the lock, and another died while breaking it.
+    writeFileSync(`${path}.lock`, "2147483646");
+    writeFileSync(`${path}.lock.break`, "2147483645");
+    const script = `
+      import { fileBudget } from ${JSON.stringify(BUDGET_JS)};
+      const b = fileBudget({ path: ${JSON.stringify(path)}, engagement: "stale", max: 500, intervalMs: 0 });
+      const ids = [];
+      for (let i = 0; i < 25; i++) ids.push(b.reserve(0).requestId);
+      process.stdout.write(ids.join(","));
+    `;
+    const run = () => new Promise<number[]>((resolve, reject) => {
+      const p = spawn(process.execPath, ["--input-type=module", "-e", script]);
+      let out = "";
+      let err = "";
+      p.stdout.on("data", (d) => (out += d));
+      p.stderr.on("data", (d) => (err += d));
+      p.on("close", (code) => (code === 0 ? resolve(out.split(",").map(Number)) : reject(new Error(err))));
+    });
+    const all = (await Promise.all(Array.from({ length: 6 }, run))).flat();
+    assert.equal(all.length, 150);
+    assert.equal(new Set(all).size, 150, "every request id was handed out exactly once: no two processes held the lock together");
+    assert.equal((JSON.parse(readFileSync(path, "utf8")) as { sent: number }).sent, 150);
+    assert.ok(!existsSync(`${path}.lock`) && !existsSync(`${path}.lock.break`));
+  } finally { done(); }
+});
+
+test("a live holder is never robbed by a breaker, and the breaker's marker is not left behind", () => {
+  const { dir, done } = tmp();
+  try {
+    const path = join(dir, "u.json");
+    writeFileSync(`${path}.lock`, String(process.ppid)); // alive, not us, fresh
+    const started = Date.now();
+    assert.throws(() => fileBudget({ path, engagement: "e", max: 5, intervalMs: 0 }).reserve(0), BudgetExceededError);
+    assert.ok(Date.now() - started >= 4000, "it waited instead of stealing");
+    assert.equal(readFileSync(`${path}.lock`, "utf8"), String(process.ppid), "and the owner's lock is untouched");
+    assert.ok(!existsSync(`${path}.lock.break`), "no breaker marker left behind");
+  } finally { done(); }
+});

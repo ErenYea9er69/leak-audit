@@ -16,6 +16,7 @@ import {
   isBlockedHost,
   isBlockedPath,
   isMultiTenantBase,
+  isSharedHostingApex,
 } from "./platform.js";
 
 // Hard ceilings in code. A typo in a scope file cannot raise them.
@@ -29,7 +30,9 @@ const PLAIN = /^[^\p{Cc}\p{Cf}]*$/u;
 const isPlain = (s: string): boolean => PLAIN.test(s);
 const text = z.string().trim().min(1).max(200).refine(isPlain, "must not contain control characters");
 const email = z.email().max(254);
-const tableName = z.string().regex(/^[a-z_][a-z0-9_]{0,62}$/, "lowercase table name, letters, digits, underscore");
+// The prefix is a safety rule, not style: a typo such as `profiles` in this list would make the guard accept DELETE and
+// PATCH against a real table. A table that is not called canary_* can never be written to, whatever the scope says.
+const tableName = z.string().regex(/^canary_[a-z0-9_]{1,56}$/, "canary tables must be named canary_<something>: lowercase letters, digits, underscore");
 
 const AuthorizationSchema = z.strictObject({
   owner_name: text,
@@ -96,6 +99,9 @@ const ScopeSchema = z
       const wildcard = h.startsWith("*.");
       const base = wildcard ? h.slice(2) : h;
       if (isBlockedHost(base)) add(["targets", "hosts", i], `${h} is platform infrastructure and can never be a target`);
+      if (!wildcard && isSharedHostingApex(base)) {
+        add(["targets", "hosts", i], `${h} is a shared hosting domain, not an app; list your own subdomain of it`);
+      }
       if (wildcard && isMultiTenantBase(base)) {
         add(["targets", "hosts", i], `${h} would authorise other people's apps on a shared domain; list exact hosts instead`);
       }

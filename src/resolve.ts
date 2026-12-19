@@ -11,8 +11,9 @@ const V4: [string, number][] = [
   ["198.18.0.0", 15], ["198.51.100.0", 24], ["203.0.113.0", 24], ["224.0.0.0", 4], ["240.0.0.0", 4],
 ];
 const V6: [string, number][] = [
-  ["::", 128], ["::1", 128], ["64:ff9b::", 96], ["64:ff9b:1::", 48], ["100::", 64], ["2001::", 23],
-  ["2001:db8::", 32], ["2002::", 16], ["fc00::", 7], ["fe80::", 10], ["ff00::", 8],
+  // ::/96 is the deprecated IPv4-compatible range (::127.0.0.1); ::ffff:0:0:0/96 is IPv4-translated (SIIT).
+  ["::", 96], ["::ffff:0:0:0", 96], ["64:ff9b::", 96], ["64:ff9b:1::", 48], ["100::", 64], ["2001::", 23],
+  ["2001:db8::", 32], ["2002::", 16], ["3fff::", 20], ["fc00::", 7], ["fe80::", 10], ["fec0::", 10], ["ff00::", 8],
 ];
 for (const [a, p] of V4) NON_PUBLIC.addSubnet(a, p, "ipv4");
 for (const [a, p] of V6) NON_PUBLIC.addSubnet(a, p, "ipv6");
@@ -23,7 +24,8 @@ export function isPublicAddress(address: string): boolean {
   const mapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(addr);
   const v4 = mapped ? mapped[1]! : addr;
   if (/^\d{1,3}(?:\.\d{1,3}){3}$/.test(v4)) {
-    if (v4.split(".").some((o) => Number(o) > 255)) return false;
+    // Only canonical dotted quads. "010.0.0.1" is read as octal by some stacks and as decimal by others.
+    if (v4.split(".").some((o) => Number(o) > 255 || (o.length > 1 && o.startsWith("0")))) return false;
     return !NON_PUBLIC.check(v4, "ipv4");
   }
   if (!addr.includes(":") || !/^[0-9a-f:.]+$/i.test(addr)) return false;
