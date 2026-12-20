@@ -94,6 +94,11 @@ export function createPinnedTransport(opts: PinnedOptions = {}): Transport {
           if (decoder !== null) {
             stream = res.pipe(decoder);
             res.on("error", (e) => decoder.destroy(e));
+            // The caller stops reading at its size cap and destroys the decoder. The raw response would then sit paused
+            // with its socket open until the request timeout (15 s), keeping the process alive. Close it with the decoder.
+            decoder.once("close", () => {
+              if (!res.destroyed) res.destroy();
+            });
             out.delete("content-encoding");
             out.delete("content-length");
           }

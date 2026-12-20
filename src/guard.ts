@@ -13,6 +13,7 @@ import {
 } from "./errors.js";
 import { hostMatches, isBlockedHost, isBlockedPath, restPath } from "./platform.js";
 import { createPinnedTransport } from "./pinned.js";
+import { classifyKey } from "./recon/keys.js";
 import { isPublicAddress, resolveAll } from "./resolve.js";
 import { assertValidated, assertWindowOpen, engagementId, scopeSource, type Scope } from "./scope.js";
 import { VERSION } from "./version.js";
@@ -32,6 +33,9 @@ const FORBIDDEN_HEADERS = new Set([
 ]);
 // PostgREST picks the schema from these headers, so on a write they can redirect it from the declared canary table
 // to a same-named table in another exposed schema.
+// The same override, spelled as a query parameter (Rails, Laravel, Express with method-override and others read it): a
+// GET that the guard approved as a read could be executed by the server as a DELETE.
+const METHOD_OVERRIDE_PARAMS = new Set(["_method", "_http_method", "x-http-method", "x-http-method-override", "x-method-override"]);
 const SCHEMA_HEADERS = new Set(["accept-profile", "content-profile"]);
 const HEADER_NAME_RE = /^[a-z0-9!#$%&'*+.^_`|~-]+$/;
 const HEADER_VALUE_BAD_RE = /[\u0000-\u0008\u000a-\u001f\u007f]/;
@@ -293,6 +297,22 @@ export function createGuard(scope: Scope, opts: GuardOptions = {}): Guard {
     }
   }
 
+  // This tool shows what a STRANGER can do. A key that bypasses row level security (a service_role JWT, an sb_secret_ key)
+  // would turn every answer into something no stranger could get, so it is never sent, whoever passes it in.
+  function assertNoSecretKey(value: string, where: string): void {
+    const v = value.replace(/^Bearer[ \t]+/i, "").trim();
+    if ((v.startsWith("sb_secret_") || v.startsWith("eyJ")) && classifyKey(v, 0)?.class === "secret") {
+      throw new InvalidRequestError(`${where} carries a secret-class key (service_role or sb_secret_); the guard never sends one`);
+    }
+  }
+
+  function assertQuerySafe(u: URL): void {
+    for (const key of u.searchParams.keys()) {
+      if (METHOD_OVERRIDE_PARAMS.has(key.toLowerCase())) throw new InvalidRequestError(`query parameter ${key} can change the method on the server and is not allowed`);
+    }
+    for (const [key, value] of u.searchParams) assertNoSecretKey(value, `query parameter ${key}`);
+  }
+
   function buildHeaders(h: Record<string, string> | undefined, method: string): Record<string, string> {
     const entries = Object.entries(h ?? {});
     if (entries.length > MAX_HEADERS) throw new InvalidRequestError(`more than ${MAX_HEADERS} headers`);
@@ -304,6 +324,7 @@ export function createGuard(scope: Scope, opts: GuardOptions = {}): Guard {
       if (typeof v !== "string" || HEADER_VALUE_BAD_RE.test(v) || v.length > MAX_HEADER_VALUE) {
         throw new InvalidRequestError(`header ${k} has an invalid value`);
       }
+      assertNoSecretKey(v, `header ${k}`);
       if (SCHEMA_HEADERS.has(key) && WRITE_METHODS.has(method) && v.trim() !== "public") {
         throw new InvalidRequestError(`header ${k} may only be "public" on a write: canary tables are declared in the public schema`);
       }
@@ -320,6 +341,7 @@ export function createGuard(scope: Scope, opts: GuardOptions = {}): Guard {
     assertNotPlatform(url);
     assertInTargets(url);
     assertPathShape(url);
+    assertQuerySafe(url);
     assertAction(method, url, req.body);
     assertLimit(method, url);
     const headers = buildHeaders(req.headers, method);

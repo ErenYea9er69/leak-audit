@@ -74,6 +74,11 @@ function isCardNumber(s: string): boolean {
   return digits.length >= 13 && digits.length <= 19 && /^[2-6]/.test(digits) && luhn(digits);
 }
 
+/** A whole number of seven digits or more (a price in cents or a row count is rarely that long; an identifier is). */
+function isLongInteger(n: number): boolean {
+  return Number.isInteger(n) && Math.abs(n) >= 1_000_000;
+}
+
 /** ISO 13616 mod-97 check. Keeps `AB12 CDEF GHIJ KLMN` and similar from being taken for an account number. */
 function isIban(s: string): boolean {
   const t = s.replace(/ /g, "").toUpperCase();
@@ -557,6 +562,14 @@ export function createRedactor(opts: RedactorOptions = {}): Redactor {
         if (forced !== null) {
           bump(tally, forced);
           return MASKS[forced];
+        }
+        // The text rules above only ever see strings. A number is a value too: a card number, a phone number written
+        // without a plus, a national id or an account number is stored as a JSON number in plenty of schemas, under a
+        // column name no list knows. Seven digits or more is an identifier, not a price or a count, so it is masked.
+        if (typeof v === "number" && isLongInteger(v)) {
+          const kind: Kind = isCardNumber(String(v)) ? "card" : "id";
+          bump(tally, kind);
+          return MASKS[kind];
         }
         return v;
       case "object": {

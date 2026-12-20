@@ -126,6 +126,7 @@ const ScopeSchema = z
       if (/%|;|\/\//.test(u.pathname)) add(path, "path must not contain percent-encoding, semicolons or empty segments");
       if (!HOSTNAME_RE.test(u.hostname)) add(path, "host must be a DNS name (no IP addresses, no localhost)");
       else if (isBlockedHost(u.hostname)) add(path, `${u.hostname} is platform infrastructure and can never be a target`);
+      else if (isSharedHostingApex(u.hostname)) add(path, `${u.hostname} is a shared hosting domain, not an app; use your own subdomain of it`);
       if (isBlockedPath(u.pathname)) add(path, "auth endpoints can never be a target");
     });
 

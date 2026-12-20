@@ -1,7 +1,7 @@
 {
   "name": "stranger-test",
-  "version": "0.4.0",
-  "description": "Stranger Test audit. Phase 1: scope and authorization guard. Phase 2: evidence ledger, redactor, data minimizer, auto-purge, recorder.",
+  "version": "0.6.0",
+  "description": "Stranger Test audit. Phase 1: scope and authorization guard. Phase 2: evidence ledger, redactor, data minimizer, auto-purge, recorder. Phase 3: recon (stack fingerprint, bundle config, source maps, routes, resources, exposed files).",
   "type": "module",
   "license": "UNLICENSED",
   "bin": {
@@ -25,7 +25,7 @@
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
-    "test": "npm run build && node --test dist/test/scope.test.js dist/test/guard.test.js dist/test/hardening.test.js dist/test/budget.test.js dist/test/resolve.test.js dist/test/cli.test.js dist/test/no-direct-network.test.js dist/test/redact.test.js dist/test/minimize.test.js dist/test/ledger.test.js dist/test/purge.test.js dist/test/evidence-boundary.test.js dist/test/recorder.test.js dist/test/pinned.test.js",
+    "test": "npm run build && node --test dist/test/regression.test.js dist/test/recon-build.test.js dist/test/recon-real-source.test.js dist/test/recon-e2e.test.js dist/test/recon-guard.test.js dist/test/scope.test.js dist/test/guard.test.js dist/test/hardening.test.js dist/test/budget.test.js dist/test/resolve.test.js dist/test/cli.test.js dist/test/no-direct-network.test.js dist/test/redact.test.js dist/test/minimize.test.js dist/test/ledger.test.js dist/test/purge.test.js dist/test/evidence-boundary.test.js dist/test/recorder.test.js dist/test/pinned.test.js",
     "prepublishOnly": "npm test"
   },
   "dependencies": {

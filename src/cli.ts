@@ -6,6 +6,11 @@ import { ExitCode, StrangerTestError, UsageError } from "./errors.js";
 import { createGuard } from "./guard.js";
 import { createLedger } from "./ledger.js";
 import { LEDGER_FILE, readLedgerState, verifyLedger } from "./ledger-format.js";
+import { createRecorder } from "./recorder.js";
+import { createRedactor } from "./redact.js";
+import { ReconAbort } from "./recon/fetcher.js";
+import { summarize, writeInventoryFile } from "./recon/inventory.js";
+import { runRecon } from "./recon/recon.js";
 import { assertWindowOpen, engagementId, loadScope, type Scope } from "./scope.js";
 import { VERSION } from "./version.js";
 
@@ -16,6 +21,8 @@ Usage:
   stranger-test check <scope.json> <METHOD> <url>
   stranger-test verify <scope.json>
   stranger-test purge <scope.json> <report-file>
+  stranger-test recon <scope.json> <https-url> [--max-requests N] [--max-scripts N] [--max-maps N]
+                                               [--no-exposure] [--no-source-maps] [--out <file>]
 
 validate  Load the scope, validate it, confirm the engagement window is open.
 check     Ask the guard whether a request would be allowed. Offline: nothing is sent.
@@ -23,6 +30,11 @@ verify    Check the evidence ledger kept next to the scope file: hash chain, cap
           request the budget counted has a ledger line. Read-only. Works after the window has closed.
 purge     After the report is delivered: delete the capture files, keep the ledger, record the deletion in it.
           <report-file> must exist; its sha256 is written to the ledger. Works after the window has closed.
+
+recon     Read the target the way a stranger's browser would and write an inventory: stack, backend, keys and names in the
+          public code, routes, source maps, exposed files. GET and HEAD only; nothing is sent to a backend it finds.
+          Every request goes through the guard and the ledger. The inventory is written redacted to <scope>.inventory.json
+          (or --out). Uses at most 40% of the remaining request budget, 300 at most, unless --max-requests says otherwise.
 
 Create a file named STOP next to the scope file to engage the kill switch.
 Exit codes: 0 ok, 2 usage, 10-14 scope problems, 20-26 guard denials, 30 transport, 40-43 evidence problems.
@@ -103,7 +115,7 @@ function purgeEvidence(scope: Scope, scopePath: string, reportPath: string): num
   return ExitCode.OK;
 }
 
-function run(argv: string[]): number {
+async function run(argv: string[]): Promise<number> {
   const [cmd, scopePath, ...rest] = argv;
   if (cmd === undefined || cmd === "--help" || cmd === "-h") {
     out(HELP);
@@ -113,7 +125,7 @@ function run(argv: string[]): number {
     out(VERSION);
     return ExitCode.OK;
   }
-  if (cmd !== "validate" && cmd !== "check" && cmd !== "verify" && cmd !== "purge") throw new UsageError(`unknown command: ${cmd}`);
+  if (cmd !== "validate" && cmd !== "check" && cmd !== "verify" && cmd !== "purge" && cmd !== "recon") throw new UsageError(`unknown command: ${cmd}`);
   if (scopePath === undefined) throw new UsageError(`${cmd} needs a scope file`);
 
   // Evidence work happens after delivery, usually after the window has closed, so it does not check the window.
@@ -152,6 +164,8 @@ function run(argv: string[]): number {
     return ExitCode.OK;
   }
 
+  if (cmd === "recon") return reconCommand(scope, scopePath, guard, rest);
+
   const [method, url, ...extra] = rest;
   if (method === undefined || url === undefined || extra.length > 0) throw new UsageError("check needs <METHOD> <url>");
   const approved = guard.evaluate({ method, url });
@@ -159,14 +173,67 @@ function run(argv: string[]): number {
   return ExitCode.OK;
 }
 
-try {
-  process.exitCode = run(process.argv.slice(2));
-} catch (e) {
-  if (e instanceof StrangerTestError) {
-    process.stderr.write(`error[${e.code}]: ${e.message}\n`);
-    process.exitCode = e.exitCode;
-  } else {
-    process.stderr.write(`internal error: ${(e as Error).stack ?? String(e)}\n`);
-    process.exitCode = ExitCode.INTERNAL;
+
+function intFlag(name: string, v: string | undefined, min: number, max: number): number {
+  if (v === undefined || !/^\d{1,6}$/.test(v) || Number(v) < min || Number(v) > max) throw new UsageError(`${name} needs a whole number from ${min} to ${max}`);
+  return Number(v);
+}
+
+async function reconCommand(scope: Scope, scopePath: string, guard: ReturnType<typeof createGuard>, args: string[]): Promise<number> {
+  const [url, ...flags] = args;
+  if (url === undefined || url.startsWith("--")) throw new UsageError("recon needs <scope.json> <https-url>");
+  // A URL that cannot be parsed is a usage mistake (exit 2). One that parses but is not https is refused by recon itself (exit 26).
+  try {
+    new URL(url);
+  } catch {
+    throw new UsageError(`recon needs a valid https URL, got: ${JSON.stringify(url.slice(0, 100))}`);
+  }
+  const o: { maxRequests?: number; maxScripts?: number; maxSourceMaps?: number; skipExposure?: boolean; skipSourceMaps?: boolean } = {};
+  let outPath = `${resolve(scopePath)}.inventory.json`;
+  for (let i = 0; i < flags.length; i++) {
+    const f = flags[i]!;
+    if (f === "--no-exposure") o.skipExposure = true;
+    else if (f === "--no-source-maps") o.skipSourceMaps = true;
+    else if (f === "--max-requests") o.maxRequests = intFlag(f, flags[++i], 1, 2000);
+    else if (f === "--max-scripts") o.maxScripts = intFlag(f, flags[++i], 1, 500);
+    else if (f === "--max-maps") o.maxSourceMaps = intFlag(f, flags[++i], 0, 100);
+    else if (f === "--out") {
+      const v = flags[++i];
+      if (v === undefined || v === "") throw new UsageError("--out needs a file name");
+      outPath = resolve(v);
+    } else throw new UsageError(`unknown option for recon: ${f}`);
+  }
+  const ledger = createLedger(scope);
+  const recorder = createRecorder(guard, ledger);
+  const redactor = createRedactor({ extraTerms: [scope.authorization.owner_name, scope.emergency_contact.name] });
+  let code: number = ExitCode.OK;
+  let result;
+  try {
+    result = await runRecon({ guard, recorder, redactor, target: url, ...o });
+  } catch (e) {
+    if (e instanceof ReconAbort) throw new StrangerTestError(e.code, e.message);
+    throw e;
+  }
+  writeInventoryFile(outPath, result.inventory);
+  out(summarize(result.inventory));
+  out(`inventory  ${outPath}`);
+  out(`evidence   ${evidenceDir(scopePath)} (run verify to check the ledger)`);
+  if (!result.inventory.complete) code = ExitCode[result.inventory.aborted?.code as keyof typeof ExitCode] ?? ExitCode.INTERNAL;
+  return code;
+}
+
+async function main(): Promise<void> {
+  try {
+    process.exitCode = await run(process.argv.slice(2));
+  } catch (e) {
+    if (e instanceof StrangerTestError) {
+      process.stderr.write(`error[${e.code}]: ${e.message}\n`);
+      process.exitCode = e.exitCode;
+    } else {
+      process.stderr.write(`internal error: ${(e as Error).stack ?? String(e)}\n`);
+      process.exitCode = ExitCode.INTERNAL;
+    }
   }
 }
+
+void main();

@@ -6,3 +6,5 @@ STOP
 *.usage.json.lock
 *.usage.json.*.tmp
 *.evidence/
+*.inventory.json
+*.inventory.json.tmp

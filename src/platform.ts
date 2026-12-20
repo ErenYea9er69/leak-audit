@@ -46,7 +46,9 @@ const BLOCKED_HOSTS = [
 ];
 
 export function isBlockedHost(host: string): boolean {
-  return BLOCKED_HOSTS.some((p) => hostMatches(host, p));
+  // "supabase.com." with a trailing dot is the same host in DNS; the URL parser keeps the dot, so it is removed here.
+  const h = host.endsWith(".") ? host.slice(0, -1) : host;
+  return BLOCKED_HOSTS.some((p) => hostMatches(h, p));
 }
 
 export function normalizePath(path: string): string {

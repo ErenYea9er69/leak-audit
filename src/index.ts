@@ -19,3 +19,8 @@ export type { Ledger, LedgerOptions, RecordOptions } from "./ledger.js";
 export { verifyLedger } from "./ledger-format.js";
 export type { Line, RequestLine, VerifyReport } from "./ledger-format.js";
 export type { PurgeOptions, PurgeResult } from "./purge.js";
+export { runRecon } from "./recon/recon.js";
+export type { ReconOptions } from "./recon/recon.js";
+export { ReconAbort } from "./recon/fetcher.js";
+export { summarize, writeInventoryFile } from "./recon/inventory.js";
+export type { Handoff, Inventory, ReconResult } from "./recon/inventory.js";
