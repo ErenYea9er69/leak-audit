@@ -3,7 +3,7 @@ import type { Guard } from "../guard.js";
 import type { Redactor } from "../redact.js";
 import type { Recorder } from "../recorder.js";
 import { VERSION } from "../version.js";
-import { EXPOSURE_PROBES, answerOf, baselinePaths, headSaysBinary, isFallback, isHtml, verifyContent, type Answer, type ExposureProbe, type ExposureResult } from "./exposure.js";
+import { EXPOSURE_PROBES, answerOf, baselinePaths, expectsHtmlPage, headSaysBinary, isFallback, isHtml, verifyContent, type Answer, type ExposureProbe, type ExposureResult } from "./exposure.js";
 import { EMPTY_EXTRACTED, extractConfig, type Extracted, type FirebaseHit, type KeyHit } from "./extract.js";
 import { createFetcher, ReconAbort, type Fetcher, type Reach } from "./fetcher.js";
 import { fingerprint } from "./fingerprint.js";
@@ -679,7 +679,7 @@ async function probeExposure(f: Fetcher, origin: string, nonce: string, out: Exp
       out.push(result(p, { ...base, status: "not_exposed", verified: "none", reason: status >= 300 && status < 400 ? "redirected" : `http ${status}` }));
       continue;
     }
-    const expectsHtml = p.kind === "api_docs" || p.kind === "directory_listing";
+    const expectsHtml = expectsHtmlPage(p.kind);
     if (fallback && isFallback(a, baselines)) {
       out.push(result(p, { ...base, status: "not_exposed", verified: "none", reason: "answers exactly like a path that does not exist (the host serves its home page for every path)" }));
       continue;

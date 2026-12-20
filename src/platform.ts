@@ -105,3 +105,15 @@ export function isMultiTenantBase(base: string): boolean {
 export function isSharedHostingApex(host: string): boolean {
   return MULTI_TENANT_BASES.has(host);
 }
+
+const SUPABASE_PROJECT_HOST = /^[a-z]{20}\.supabase\.co$/;
+
+/**
+ * A host under supabase.co that is not a project host. Project hosts are `<20 letters>.supabase.co`; anything else under
+ * that domain (status, realtime, the platform's own services) belongs to Supabase, not to the owner who signed the scope.
+ * The bare apex `supabase.co` is handled by the shared-hosting rules, so it is not reported here.
+ */
+export function isPlatformSupabaseHost(host: string): boolean {
+  const h = host.endsWith(".") ? host.slice(0, -1) : host;
+  return h.endsWith(".supabase.co") && !SUPABASE_PROJECT_HOST.test(h);
+}

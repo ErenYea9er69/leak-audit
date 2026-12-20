@@ -8,3 +8,6 @@ STOP
 *.evidence/
 *.inventory.json
 *.inventory.json.tmp
+*.anon.json
+*.anon.json.tmp
+!test/real/app/dist/

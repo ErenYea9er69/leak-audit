@@ -23,6 +23,14 @@ export interface KeyInfo {
   expired?: boolean;
 }
 
+// Postgres roles that bypass row level security or administer the project. A token that claims one of them is secret-class
+// whoever signed it: a self-hosted project or a custom issuer must not be able to hide a service_role key behind an
+// `iss` the classifier does not know.
+export const PRIVILEGED_ROLES: ReadonlySet<string> = new Set([
+  "service_role", "supabase_admin", "postgres", "supabase_auth_admin", "supabase_storage_admin", "supabase_read_only_user",
+  "dashboard_user", "pgbouncer", "authenticator",
+]);
+
 const B64URL = /^[A-Za-z0-9_-]+$/;
 const MAX_SEGMENT = 8192;
 
@@ -63,7 +71,8 @@ export function classifyKey(value: string, nowMs: number): KeyInfo | null {
   const issuer = typeof payload["iss"] === "string" ? payload["iss"].slice(0, 64) : undefined;
   const exp = typeof payload["exp"] === "number" && Number.isFinite(payload["exp"]) ? payload["exp"] : undefined;
   const supabaseStyle = (role === "anon" || role === "service_role" || role === "authenticated") && (issuer?.startsWith("supabase") === true || ref !== undefined);
-  const cls: KeyClass = !supabaseStyle ? "unknown" : role === "anon" ? "publishable" : role === "service_role" ? "secret" : "user_token";
+  const privileged = role !== undefined && PRIVILEGED_ROLES.has(role);
+  const cls: KeyClass = privileged ? "secret" : !supabaseStyle ? "unknown" : role === "anon" ? "publishable" : role === "service_role" ? "secret" : "user_token";
   return {
     format: "jwt",
     class: cls,

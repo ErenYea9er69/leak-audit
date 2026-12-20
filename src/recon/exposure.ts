@@ -10,7 +10,7 @@ import { createHash } from "node:crypto";
 // byte-for-byte what a made-up path gets. File contents are examined in memory and never stored: a verdict keeps names
 // and counts (the NAMES of variables in an .env, never their values).
 
-export type ExposureKind = "env_file" | "git_repo" | "backup_archive" | "sql_dump" | "package_manifest" | "npmrc" | "compose_file" | "ds_store" | "dev_server" | "api_docs" | "directory_listing";
+export type ExposureKind = "env_file" | "git_repo" | "backup_archive" | "sql_dump" | "package_manifest" | "npmrc" | "compose_file" | "ds_store" | "dev_server" | "api_docs" | "directory_listing" | "debug_endpoint";
 export type ProbeMode = "text" | "binary";
 
 export interface ExposureProbe {
@@ -47,6 +47,11 @@ export const EXPOSURE_PROBES: readonly ExposureProbe[] = [
   text("/backup.sql", "sql_dump", K * K),
   text("/database.sql", "sql_dump", K * K),
   text("/@vite/client", "dev_server", K * K),
+  text("/debug", "debug_endpoint", 256 * K),
+  text("/_debug", "debug_endpoint", 256 * K),
+  text("/phpinfo.php", "debug_endpoint", 256 * K),
+  text("/actuator/env", "debug_endpoint", 256 * K),
+  text("/server-status", "debug_endpoint", 256 * K),
   text("/swagger.json", "api_docs", K * K),
   text("/openapi.json", "api_docs", K * K),
   text("/api-docs", "api_docs", K * K),
@@ -92,6 +97,9 @@ export function answerOf(status: number, headers: Readonly<Record<string, string
 export function isFallback(a: Answer, baselines: readonly Answer[]): boolean {
   return baselines.some((b) => b.status === a.status && b.contentType === a.contentType && b.bytes !== null && a.bytes !== null && b.bytes === a.bytes && (a.sha256 === undefined || b.sha256 === undefined || a.sha256 === b.sha256));
 }
+
+/** Kinds whose real answer is an HTML page, so an HTML body is not proof of a catch-all for them. */
+export const expectsHtmlPage = (kind: ExposureKind): boolean => kind === "api_docs" || kind === "directory_listing" || kind === "debug_endpoint";
 
 export const isHtml = (contentType: string, body: string | null): boolean =>
   contentType === "text/html" || contentType === "application/xhtml+xml" || (body !== null && /^[\s\uFEFF]*<(?:!doctype html|html)/i.test(body.slice(0, 256)));
@@ -169,6 +177,22 @@ function verifyApiDocs(contentType: string, body: string): Verified | null {
   return null;
 }
 
+/**
+ * Debug and diagnostics pages: a PHP info page, a Spring Boot actuator, Apache's server-status, a Werkzeug or Django debug
+ * page, a framework error page with a stack trace. Each shape below is specific to its product, so an ordinary page that
+ * merely contains the word "debug" does not count. Only a verdict and the product name are kept, never the page.
+ */
+function verifyDebug(body: string): Verified | null {
+  const head = body.slice(0, 64 * K);
+  if (/<title>[ \t\r\n]{0,8}phpinfo\(\)|PHP Version [0-9]+\.[0-9]+/i.test(head) && /Configuration|System|php\.ini/i.test(head)) return { detail: "PHP info page (server paths, configuration and environment)" };
+  if (/"propertySources"[ \t\r\n]{0,8}:[ \t\r\n]{0,8}\[/.test(head) && /"activeProfiles"/.test(head)) return { detail: "Spring Boot actuator /env (configuration properties)" };
+  if (/<title>[ \t\r\n]{0,8}Apache Status|Apache Server Status for/i.test(head)) return { detail: "Apache server-status (live requests and client addresses)" };
+  if (/Werkzeug Debugger|werkzeug\.palletsprojects\.com|<title>[^<]{0,80}\/\/ Werkzeug/i.test(head)) return { detail: "Werkzeug debugger (interactive console)" };
+  if (/You're seeing this error because you have <code>DEBUG = True<\/code>/i.test(head)) return { detail: "Django debug page (settings are shown on errors)" };
+  if (/Traceback \(most recent call last\):|at [A-Za-z0-9_$.]{3,80}\([A-Za-z0-9_$.\/\\-]{1,120}:\d{1,6}:\d{1,6}\)\n\s+at /.test(head)) return { detail: "stack trace (code paths and library versions)" };
+  return null;
+}
+
 const LISTING = /<title>[ \t\r\n]{0,8}(?:Index of \/|listing directory|Directory listing for|Files within)|<h1>[ \t\r\n]{0,8}Index of \/|Directory listing for \//i;
 
 export function verifyContent(probe: ExposureProbe, contentType: string, body: string): Verified | null {
@@ -191,6 +215,8 @@ export function verifyContent(probe: ExposureProbe, contentType: string, body: s
       return verifyApiDocs(contentType, body);
     case "directory_listing":
       return LISTING.test(body.slice(0, 64 * K)) ? { detail: "directory listing (file names are public)" } : null;
+    case "debug_endpoint":
+      return verifyDebug(body);
     case "ds_store":
     case "backup_archive":
       return null; // binary: decided from headers only

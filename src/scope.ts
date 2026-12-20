@@ -16,6 +16,7 @@ import {
   isBlockedHost,
   isBlockedPath,
   isMultiTenantBase,
+  isPlatformSupabaseHost,
   isSharedHostingApex,
 } from "./platform.js";
 
@@ -99,6 +100,7 @@ const ScopeSchema = z
       const wildcard = h.startsWith("*.");
       const base = wildcard ? h.slice(2) : h;
       if (isBlockedHost(base)) add(["targets", "hosts", i], `${h} is platform infrastructure and can never be a target`);
+      else if (!wildcard && isPlatformSupabaseHost(base)) add(["targets", "hosts", i], `${h} is a Supabase platform host, not a project; list the project under supabase_projects`);
       if (!wildcard && isSharedHostingApex(base)) {
         add(["targets", "hosts", i], `${h} is a shared hosting domain, not an app; list your own subdomain of it`);
       }
@@ -126,6 +128,7 @@ const ScopeSchema = z
       if (/%|;|\/\//.test(u.pathname)) add(path, "path must not contain percent-encoding, semicolons or empty segments");
       if (!HOSTNAME_RE.test(u.hostname)) add(path, "host must be a DNS name (no IP addresses, no localhost)");
       else if (isBlockedHost(u.hostname)) add(path, `${u.hostname} is platform infrastructure and can never be a target`);
+      else if (isPlatformSupabaseHost(u.hostname)) add(path, `${u.hostname} is a Supabase platform host, not a project; list the project under supabase_projects`);
       else if (isSharedHostingApex(u.hostname)) add(path, `${u.hostname} is a shared hosting domain, not an app; use your own subdomain of it`);
       if (isBlockedPath(u.pathname)) add(path, "auth endpoints can never be a target");
     });

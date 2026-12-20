@@ -11,7 +11,7 @@ import {
   StrangerTestError,
   TransportError,
 } from "./errors.js";
-import { hostMatches, isBlockedHost, isBlockedPath, restPath } from "./platform.js";
+import { hostMatches, isBlockedHost, isBlockedPath, isPlatformSupabaseHost, restPath } from "./platform.js";
 import { createPinnedTransport } from "./pinned.js";
 import { classifyKey } from "./recon/keys.js";
 import { isPublicAddress, resolveAll } from "./resolve.js";
@@ -43,6 +43,12 @@ const MAX_HEADERS = 30;
 const MAX_HEADER_VALUE = 8192;
 const MAX_BODY_BYTES = 64 * 1024;
 const MAX_LIMIT = 3;
+// The ledger refuses a URL longer than 8192 characters after masking. A request that long would be sent and its answer then
+// dropped as unrecordable, so it is refused here, before it costs anything. Nothing this tool asks for comes close.
+const MAX_URL_CHARS = 4096;
+// `Prefer: count=exact` makes PostgreSQL count every row of the table. On a client's production database that is a load
+// the tool has no right to create. `count=estimated` and `count=planned` read planner statistics and are allowed.
+const COUNT_EXACT = /(?:^|[,;\s])count[ \t]*=[ \t]*"?exact"?(?:$|[,;\s])/i;
 // PostgREST query parameters that shape a result but do not select rows. Anything else in a query is a column filter.
 const NON_FILTER_PARAMS = new Set(["select", "order", "limit", "offset", "columns", "on_conflict", "apikey"]);
 const MAX_RESPONSE_BYTES = 5 * 1024 * 1024;
@@ -204,6 +210,7 @@ export function createGuard(scope: Scope, opts: GuardOptions = {}): Guard {
   }
 
   function parseUrl(raw: string): URL {
+    if (typeof raw === "string" && raw.length > MAX_URL_CHARS) throw new InvalidRequestError(`URL is longer than ${MAX_URL_CHARS} characters`);
     let u: URL;
     try {
       u = new URL(raw);
@@ -219,7 +226,7 @@ export function createGuard(scope: Scope, opts: GuardOptions = {}): Guard {
   }
 
   function assertNotPlatform(u: URL): void {
-    if (isBlockedHost(u.hostname)) {
+    if (isBlockedHost(u.hostname) || isPlatformSupabaseHost(u.hostname)) {
       throw new PlatformBlockedError(`${u.hostname} is platform infrastructure and is never touched`);
     }
     if (isBlockedPath(u.pathname)) {
@@ -284,8 +291,9 @@ export function createGuard(scope: Scope, opts: GuardOptions = {}): Guard {
       }
     }
     // Decoded and case-folded, so /%72est/v1/x, /REST/v1/x and /rest/v1/%78 are all recognised as table reads.
-    if (method !== "GET" || restPath(u.pathname) === null) return;
-    if (!u.searchParams.has("limit")) throw new LimitViolationError(`GET ${u.pathname} requires limit<=${MAX_LIMIT}`);
+    // HEAD is held to the same rule as GET: PostgREST plans and runs the query for a HEAD and only drops the body.
+    if ((method !== "GET" && method !== "HEAD") || restPath(u.pathname) === null) return;
+    if (!u.searchParams.has("limit")) throw new LimitViolationError(`${method} ${u.pathname} requires limit<=${MAX_LIMIT}`);
     for (const select of u.searchParams.getAll("select")) {
       const paths = embedPaths(select);
       if (paths === null) throw new LimitViolationError("select could not be parsed; refusing a read it cannot bound");
@@ -298,12 +306,18 @@ export function createGuard(scope: Scope, opts: GuardOptions = {}): Guard {
   }
 
   // This tool shows what a STRANGER can do. A key that bypasses row level security (a service_role JWT, an sb_secret_ key)
-  // would turn every answer into something no stranger could get, so it is never sent, whoever passes it in.
+  // would turn every answer into something no stranger could get, so it is never sent, whoever passes it in. The whole
+  // value is scanned, not just its start: a secret key inside a Cookie header, a `Bearer` pair or a longer string is
+  // still a secret key.
+  const SECRET_PREFIX_RE = /sb_secret_[A-Za-z0-9_-]{8,}/;
+  const JWT_RE = /eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*/g;
   function assertNoSecretKey(value: string, where: string): void {
-    const v = value.replace(/^Bearer[ \t]+/i, "").trim();
-    if ((v.startsWith("sb_secret_") || v.startsWith("eyJ")) && classifyKey(v, 0)?.class === "secret") {
+    const refuse = (): never => {
       throw new InvalidRequestError(`${where} carries a secret-class key (service_role or sb_secret_); the guard never sends one`);
-    }
+    };
+    if (SECRET_PREFIX_RE.test(value)) refuse();
+    if (!value.includes("eyJ")) return;
+    for (const m of value.matchAll(JWT_RE)) if (classifyKey(m[0], 0)?.class === "secret") refuse();
   }
 
   function assertQuerySafe(u: URL): void {
@@ -325,6 +339,7 @@ export function createGuard(scope: Scope, opts: GuardOptions = {}): Guard {
         throw new InvalidRequestError(`header ${k} has an invalid value`);
       }
       assertNoSecretKey(v, `header ${k}`);
+      if (key === "prefer" && COUNT_EXACT.test(v)) throw new InvalidRequestError("Prefer: count=exact is not allowed; use count=estimated, which does not count every row");
       if (SCHEMA_HEADERS.has(key) && WRITE_METHODS.has(method) && v.trim() !== "public") {
         throw new InvalidRequestError(`header ${k} may only be "public" on a write: canary tables are declared in the public schema`);
       }
