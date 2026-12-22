@@ -8,7 +8,7 @@ import type { GitHistoryEntry, SecretsReport, TextInputFile } from "./types.js";
 const out = (line: string): void => void process.stdout.write(`${line}\n`);
 const MAX_FILE_BYTES = 16 * 1024 * 1024;
 const MAX_FILES = 500;
-const TEXT_EXT = /\.(?:[cm]?[jt]sx?|json|env|ya?ml|toml|txt|md|sql|sh|ini|cfg|conf|xml|html)$/i;
+const TEXT_EXT = /\.(?:[cm]?[jt]sx?|json|env|ya?ml|toml|txt|md|sql|sh|ini|cfg|conf|xml|html|py|go|rb|java|php|cs|rs|tfvars?)$/i;
 
 export const SECRETS_USAGE = `  stranger-test secrets <scope.json> [--bundle <file-or-dir>]... [--repo <file-or-dir>]... [--history <json-file>] [--out <file>]`;
 export const SECRETS_DESCRIPTION = `secrets   Phase 9 secret exposure scanner (offline): scans public JS bundles, repo files, and exported git history

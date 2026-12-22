@@ -29,7 +29,7 @@ export function analyzeSetCookieHeaders(url: string, rawCookies: readonly string
 
     cookies.push({ name, url, httpOnly, secure, sameSite });
 
-    const looksSession = /(?:session|sid|auth|token|jwt|sb-|__session|next-auth)/i.test(name);
+    const looksSession = /(?:session|sid|auth|token|jwt|sb-|__session|next-auth|access|refresh|user_id|csrf|logged_in|remember_me)/i.test(name);
     if (!looksSession) continue;
 
     if (!httpOnly) {
@@ -127,7 +127,9 @@ export function analyzeServerJwtAndAuth(files: readonly AuthSourceFile[]): AuthF
   for (const file of files) {
     const content = file.content;
     const isMiddleware = /(?:^|\/)middleware\.(?:[jt]sx?)$/i.test(file.name);
-    const isRouteHandler = /(?:^|\/)(?:app\/api\/.*\/route|pages\/api\/.*|actions?)\.(?:[jt]sx?)$/i.test(file.name) || /"use server"|'use server'/.test(content);
+    const isRouteHandler =
+      /(?:^|\/)(?:app\/api\/.*\/route|pages\/api\/.*|routes?\/.*|controllers?\/.*|handlers?\/.*|functions\/.*\/index|actions?)\.(?:[cm]?[jt]sx?)$/i.test(file.name) ||
+      /"use server"|'use server'|Deno\.serve\s*\(/.test(content);
 
     // 1. JWT decode without verify
     const decodeMatch = /\b(?:jwt\.decode|decodeJwt)\s*\(/.exec(content);
@@ -183,7 +185,7 @@ export function analyzeServerJwtAndAuth(files: readonly AuthSourceFile[]): AuthF
 
     // 4. Middleware-only auth check on route handlers / server actions
     if (!isMiddleware && isRouteHandler) {
-      const checksAuth = /\b(?:getUser|getSession|getServerSession|getClaims|verifyJwt|jwtVerify|requireAuth|requireAdmin|auth\(\))\b/.test(content);
+      const checksAuth = /\b(?:getUser|getServerSession|getClaims|verifyJwt|jwtVerify|requireAuth|requireAdmin|auth\(\))\b/.test(content);
       const accessesData = /\b(?:\.from\s*\(|prisma\.|db\.|sql`|supabase\.)/.test(content);
       if (accessesData && !checksAuth) {
         findings.push({

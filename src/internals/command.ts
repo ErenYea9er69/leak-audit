@@ -82,6 +82,7 @@ export async function internalsCommand(
   let advisorPath: string | undefined;
   const sqlPaths: string[] = [];
   const serverPaths: string[] = [];
+  const exposedSchemas: string[] = [];
   let anonReportPath: string | undefined;
   let outPath = `${resolve(scopePath)}.internals.json`;
 
@@ -99,6 +100,10 @@ export async function internalsCommand(
       const v = args[++i];
       if (v === undefined || v === "") throw new UsageError("--server needs a file or directory");
       serverPaths.push(v);
+    } else if (f === "--schema") {
+      const v = args[++i];
+      if (v === undefined || !/^[a-z_][a-z0-9_]{0,62}$/i.test(v)) throw new UsageError("--schema needs a valid schema name");
+      exposedSchemas.push(v.toLowerCase());
     } else if (f === "--anon-report") {
       const v = args[++i];
       if (v === undefined || v === "") throw new UsageError("--anon-report needs a file name");
@@ -121,6 +126,7 @@ export async function internalsCommand(
     ...(advisorOutput !== undefined ? { advisorOutput } : {}),
     ...(sqlFiles.length > 0 ? { sqlFiles } : {}),
     ...(serverFiles.length > 0 ? { serverFiles } : {}),
+    ...(exposedSchemas.length > 0 ? { exposedSchemas } : {}),
     ...(anonReport !== undefined ? { anonReport } : {}),
   });
 

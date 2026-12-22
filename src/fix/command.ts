@@ -63,19 +63,27 @@ export function retestCommand(args: string[], say: (line: string) => void = out)
   const diff = diffReports(readJson<AuditReport>(beforePath, "before report"), readJson<AuditReport>(afterPath, "after report"));
   if (outPath) writeAtomic(outPath, `${JSON.stringify(diff, null, 2)}\n`);
   say(summarizeRetest(diff));
-  return diff.summary.regressed ? ExitCode.INTERNAL : ExitCode.OK;
+  return diff.summary.regressed ? ExitCode.REGRESSION : ExitCode.OK;
 }
 
 export function sarifCommand(args: string[], say: (line: string) => void = out): number {
   const [reportPath, ...flags] = args;
   if (!reportPath) throw new UsageError("sarif needs <audit.json>");
   let outPath = `${resolve(reportPath)}.sarif`;
+  let failOn: "critical" | "high" | undefined;
   for (let i = 0; i < flags.length; i++) {
     if (flags[i] === "--out") outPath = flags[++i] ?? outPath;
-    else throw new UsageError(`unknown option for sarif: ${flags[i]}`);
+    else if (flags[i] === "--fail-on") {
+      const v = flags[++i];
+      if (v !== "critical" && v !== "high") throw new UsageError("--fail-on must be critical or high");
+      failOn = v;
+    } else throw new UsageError(`unknown option for sarif: ${flags[i]}`);
   }
-  const sarif = toSarif(readJson<AuditReport>(reportPath, "audit report"));
+  const report = readJson<AuditReport>(reportPath, "audit report");
+  const sarif = toSarif(report);
   writeAtomic(outPath, `${JSON.stringify(sarif, null, 2)}\n`);
   say(`sarif             ${sarif.runs[0]!.results.length} result(s) written to ${resolve(outPath)}`);
+  if (failOn === "critical" && report.counts.bySeverity.critical > 0) return ExitCode.REGRESSION;
+  if (failOn === "high" && (report.counts.bySeverity.critical > 0 || report.counts.bySeverity.high > 0)) return ExitCode.REGRESSION;
   return ExitCode.OK;
 }

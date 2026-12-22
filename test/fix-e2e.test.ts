@@ -138,7 +138,7 @@ describe("Phase 12 fix, retest differ, and SARIF CI gate", () => {
     assert.equal(fixCommand(join(tmpDir, "scope.json"), ["--report", reportPath, "--sql-out", sqlOut, "--out", prOut], () => undefined), 0);
     assert.match(readFileSync(sqlOut, "utf8"), /ENABLE ROW LEVEL SECURITY/);
     assert.equal(retestCommand([reportPath, fixedReportPath], () => undefined), 0);
-    assert.equal(retestCommand([fixedReportPath, reportPath], () => undefined), 1);
+    assert.equal(retestCommand([fixedReportPath, reportPath], () => undefined), 50);
     assert.equal(sarifCommand([reportPath, "--out", sarifOut], () => undefined), 0);
     assert.equal(JSON.parse(readFileSync(sarifOut, "utf8")).version, "2.1.0");
     assert.throws(() => fixCommand(join(tmpDir, "scope.json"), [], () => undefined), UsageError);

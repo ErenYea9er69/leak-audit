@@ -66,6 +66,7 @@ function buildPatchForFinding(f: ReportFinding): FixPatch {
       kind: "sql",
       patch: [
         `-- Fix for ${f.id}: pin search_path and restrict execution on ${fn}`,
+        `-- Note: replace () with the function's parameter types if overloaded or parameterized`,
         `ALTER FUNCTION ${fn}() SET search_path = '';`,
         `REVOKE EXECUTE ON FUNCTION ${fn}() FROM anon, public;`,
       ].join("\n"),
@@ -74,15 +75,19 @@ function buildPatchForFinding(f: ReportFinding): FixPatch {
   }
 
   if (f.phase === "anon" || (f.phase === "internals" && /RLS|0013|0007/i.test(f.title))) {
-    const table = safeSqlIdent(stripProjectPrefix(f.object));
+    const rawTable = f.object.split(/\s+policy\s+/i)[0] ?? f.object;
+    const table = safeSqlIdent(stripProjectPrefix(rawTable));
+    const policyName = f.object.match(/\bpolicy\s+"([^"]+)"/i)?.[1];
+    const dropLine = policyName !== undefined ? `DROP POLICY IF EXISTS "${policyName.replace(/"/g, '""')}" ON ${table};\n` : "";
     return {
       ...base,
       kind: "sql",
       patch: [
         `-- Fix for ${f.id}: enable RLS and restrict access on ${table}`,
+        `-- Note: adjust auth.uid() = user_id if this table uses owner_id / org_id / tenant_id`,
         `ALTER TABLE ${table} ENABLE ROW LEVEL SECURITY;`,
         `REVOKE ALL ON TABLE ${table} FROM anon;`,
-        `CREATE POLICY "${table.replace(/\./g, "_")}_owner_select"`,
+        `${dropLine}CREATE POLICY "${table.replace(/\./g, "_")}_owner_select"`,
         `  ON ${table} FOR SELECT TO authenticated`,
         `  USING (auth.uid() = user_id);`,
         `CREATE POLICY "${table.replace(/\./g, "_")}_owner_update"`,
@@ -102,6 +107,9 @@ function buildPatchForFinding(f: ReportFinding): FixPatch {
       patch: [
         `-- Fix for ${f.id}: lock down storage bucket "${bucket}" with folder ownership`,
         `UPDATE storage.buckets SET public = false WHERE id = '${bucket}';`,
+        `-- Remove any existing broad SELECT/INSERT policies on "${bucket}" first so permissive policies do not OR together`,
+        `DROP POLICY IF EXISTS "${bucket}_owner_select" ON storage.objects;`,
+        `DROP POLICY IF EXISTS "${bucket}_owner_insert" ON storage.objects;`,
         `CREATE POLICY "${bucket}_owner_select" ON storage.objects FOR SELECT TO authenticated`,
         `  USING (bucket_id = '${bucket}' AND (storage.foldername(name))[1] = auth.uid()::text);`,
         `CREATE POLICY "${bucket}_owner_insert" ON storage.objects FOR INSERT TO authenticated`,
@@ -140,7 +148,7 @@ export function buildFixPlan(report: AuditReport, nowMs: number = Date.now()): F
   ];
   for (const p of patches) {
     mdLines.push(`### ${p.findingId} — ${p.title}`);
-    mdLines.push("```sql");
+    mdLines.push(p.kind === "sql" ? "```sql" : "```md");
     mdLines.push(p.patch);
     mdLines.push("```");
     mdLines.push(`**Regression test:**`);

@@ -114,6 +114,6 @@ export async function massAssignmentCommand(
   say(summarizeMassAssignment(report));
   say(`report            ${outPath}`);
   say(`evidence          ${ledger.dir} (run verify to check the ledger)`);
-  if (!report.complete) return ExitCode.OK;
+  if (!report.complete || report.results.some((r) => r.cleanup === "failed")) return ExitCode.INTERNAL;
   return ExitCode.OK;
 }

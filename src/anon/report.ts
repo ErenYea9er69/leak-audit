@@ -101,8 +101,8 @@ export function sanitizeReport(report: AnonReport, redactor: Redactor, rawKeys: 
 
 /** Writes the report through a temporary file, owner-only. */
 export function writeAnonReportFile(path: string, report: AnonReport): void {
-  const tmp = `${path}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify(report, null, 2)}\n`, { mode: 0o600 });
+  const tmp = `${path}.${process.pid}.tmp`;
+  writeFileSync(tmp, `${JSON.stringify(report, null, 2)}\n`, { flag: "wx", mode: 0o600 });
   renameSync(tmp, path);
 }
 

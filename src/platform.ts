@@ -70,7 +70,7 @@ export function normalizePath(path: string): string {
  * Matched anywhere in the path, so a reverse-proxy prefix such as /supabase/auth/v1 does not hide it.
  */
 export function isBlockedPath(path: string): boolean {
-  return /(?:^|\/)auth\/v1(?:\/|$)/.test(normalizePath(path));
+  return /(?:^|\/)auth\/v\d+(?:\/|$)/.test(normalizePath(path));
 }
 
 /**
@@ -91,6 +91,8 @@ const MULTI_TENANT_BASES = new Set([
   "fly.dev", "railway.app", "bolt.host", "stackblitz.io", "webcontainer.io", "supabase.co",
   "azurewebsites.net", "amazonaws.com", "cloudfront.net",
   "appspot.com", "cloudfunctions.net", "run.app", "azurestaticapps.net", "convex.cloud", "convex.site",
+  "up.railway.app", "koyeb.app", "hf.space", "replit.dev", "azurecontainerapps.io", "s3.amazonaws.com",
+  "firebasestorage.app", "supabase.in", "deno.site",
   "replit.app", "repl.co", "glitch.me", "surge.sh", "ngrok.io", "ngrok-free.app", "trycloudflare.com",
   "deno.dev", "val.run", "framer.app", "framer.website", "webflow.io", "wixsite.com", "bubbleapps.io",
   "blogspot.com", "wordpress.com", "carrd.co",

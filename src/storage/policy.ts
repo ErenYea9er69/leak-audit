@@ -24,6 +24,20 @@ function stripCommentsPreserveLines(sql: string): string {
       if (i < n) { out += "  "; i += 2; }
       continue;
     }
+  if (sql[i] === "'") {
+      out += sql[i]!;
+      i++;
+      while (i < n) {
+        out += sql[i]!;
+        if (sql[i] === "'") {
+          if (sql[i + 1] === "'") { out += sql[i + 1]!; i += 2; continue; }
+          i++;
+          break;
+        }
+        i++;
+      }
+      continue;
+    }
     out += sql[i]!;
     i++;
   }
@@ -107,12 +121,17 @@ export function reviewStoragePolicies(files: readonly SqlFileInput[]): {
 
       // INSERT INTO storage.buckets (id, name, public) VALUES ('screenshots', 'screenshots', true)
       if (/^INSERT\s+INTO\s+storage\.buckets\b/i.test(text)) {
-        const valMatch = /VALUES\s*\(([^)]+)\)/i.exec(text);
-        if (valMatch !== null) {
-          const idMatch = /'([A-Za-z0-9._-]+)'/.exec(valMatch[1]!);
-          const isPublic = /\btrue\b/i.test(valMatch[1]!);
-          if (idMatch !== null) {
-            const name = idMatch[1]!;
+        const colMatch = /INSERT\s+INTO\s+storage\.buckets\s*\(([^)]+)\)\s*VALUES\s*([\s\S]+)$/i.exec(text);
+        if (colMatch !== null) {
+          const cols = colMatch[1]!.split(",").map((c) => c.trim().replace(/^"|"$/g, "").toLowerCase());
+          const idIdx = Math.max(0, cols.indexOf("id"));
+          const pubIdx = cols.indexOf("public");
+          const tuples = [...colMatch[2]!.matchAll(/\(([^)]+)\)/g)];
+          for (const tm of tuples) {
+            const vals = tm[1]!.split(",").map((v) => v.trim());
+            const name = vals[idIdx]?.replace(/^'|'$/g, "");
+            if (!name) continue;
+            const isPublic = pubIdx !== -1 ? /^true$/i.test(vals[pubIdx] ?? "") : false;
             buckets.set(name, { bucket: name, isPublic, file: file.name, line });
             if (isPublic) {
               add({

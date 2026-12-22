@@ -32,7 +32,7 @@ jobs:
             node dist/src/cli.js internals scope.json --sql supabase/migrations --out internals.json
             node dist/src/cli.js secrets scope.json --repo src --out secrets.json
             node dist/src/cli.js report scope.json --internals internals.json --secrets secrets.json --format json --out audit.json
-            node dist/src/cli.js sarif audit.json --out results.sarif
+            node dist/src/cli.js sarif audit.json --out results.sarif --fail-on high
           else
             echo "No scope.json present; running tool unit & tripwire tests."
             node --test dist/test/fix-*.test.js dist/test/internals-*.test.js dist/test/secrets-*.test.js dist/test/no-direct-network.test.js

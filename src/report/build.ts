@@ -106,8 +106,8 @@ export function buildAuditReport(opts: ReportOptions): AuditReport {
     for (const p of opts.anon.projects) {
       for (const r of p.results) {
         if (r.verdict !== "READABLE") continue;
-        const sens = r.sensitivity?.level ?? "low";
-        const mappedSens: ReportFinding["dataSensitivity"] = sens === "none" ? "low" : sens;
+        const sens = r.sensitivity?.level ?? "none";
+        const mappedSens: ReportFinding["dataSensitivity"] = sens;
         const scored = scoreSeverity({ dataSensitivity: mappedSens, exposure: "public", authRequired: "none", grade: "PROVEN" });
         push({
           phase: "anon",
@@ -332,7 +332,7 @@ export function buildAuditReport(opts: ReportOptions): AuditReport {
     opts.auth?.ledgerHead;
 
   const appendix: ScopeAppendix = {
-    ownerRef: opts.scope.authorization.owner_email,
+    ownerRef: opts.scope.authorization.permission_ref,
     permissionRef: opts.scope.authorization.permission_ref,
     grantedOn: opts.scope.authorization.granted_on,
     windowStart: opts.scope.window.start,
@@ -344,10 +344,21 @@ export function buildAuditReport(opts: ReportOptions): AuditReport {
     ...(ledgerHead !== undefined ? { ledgerHead } : {}),
   };
 
+  const phasesRun: ReportFinding["phase"][] = [];
+  if (opts.inventory !== undefined) phasesRun.push("recon");
+  if (opts.anon !== undefined) phasesRun.push("anon");
+  if (opts.isolation !== undefined) phasesRun.push("isolation");
+  if (opts.massAssignment !== undefined) phasesRun.push("mass_assignment");
+  if (opts.internals !== undefined) phasesRun.push("internals");
+  if (opts.storage !== undefined) phasesRun.push("storage");
+  if (opts.secrets !== undefined) phasesRun.push("secrets");
+  if (opts.auth !== undefined) phasesRun.push("auth");
+
   const report: AuditReport = {
     schema: 1,
     tool: `stranger-test ${VERSION}`,
     generatedAt: new Date(now()).toISOString(),
+    phasesRun,
     executiveSummary: {
       headline,
       strangerCanRead,

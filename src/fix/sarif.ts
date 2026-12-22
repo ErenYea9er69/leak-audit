@@ -30,9 +30,13 @@ export interface SarifLog {
       level: "error" | "warning" | "note";
       message: { text: string };
       locations: {
-        physicalLocation: {
+        physicalLocation?: {
           artifactLocation: { uri: string };
         };
+        logicalLocations?: {
+          fullyQualifiedName: string;
+          kind: string;
+        }[];
       }[];
       properties: {
         findingId: string;
@@ -60,16 +64,26 @@ export function toSarif(report: AuditReport): SarifLog {
         defaultConfiguration: { level: toSarifLevel(f.severity) },
       });
     }
+    const isFilePath = /^[A-Za-z0-9._\-/\\]+\.[A-Za-z0-9]{1,8}$/.test(f.object) && !/^[a-z]{20}\./.test(f.object);
     results.push({
       ruleId,
       level: toSarifLevel(f.severity),
       message: { text: `[${f.grade}/${f.severity.toUpperCase()}] ${f.title} — ${f.impact}` },
       locations: [
-        {
-          physicalLocation: {
-            artifactLocation: { uri: f.object.replace(/\\/g, "/") },
-          },
-        },
+        isFilePath
+          ? {
+              physicalLocation: {
+                artifactLocation: { uri: f.object.replace(/\\/g, "/") },
+              },
+            }
+          : {
+              logicalLocations: [
+                {
+                  fullyQualifiedName: f.object,
+                  kind: f.phase === "anon" || f.phase === "internals" ? "table" : "resource",
+                },
+              ],
+            },
       ],
       properties: {
         findingId: f.id,

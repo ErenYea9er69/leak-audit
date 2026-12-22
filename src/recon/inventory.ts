@@ -180,7 +180,7 @@ export function summarize(inv: Inventory): string {
 
 /** Writes the inventory to `path` through a temporary file, so a reader never sees half of it. Owner-only permissions. */
 export function writeInventoryFile(path: string, inv: Inventory): void {
-  const tmp = `${path}.tmp`;
-  writeFileSync(tmp, `${JSON.stringify(inv, null, 2)}\n`, { mode: 0o600 });
+  const tmp = `${path}.${process.pid}.tmp`;
+  writeFileSync(tmp, `${JSON.stringify(inv, null, 2)}\n`, { flag: "wx", mode: 0o600 });
   renameSync(tmp, path);
 }

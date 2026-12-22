@@ -19,6 +19,7 @@ export const ExitCode = {
   LEDGER_WRITE: 41,
   LEDGER_CORRUPT: 42,
   PURGE_FAILED: 43,
+  REGRESSION: 50,
 } as const;
 
 export type ErrorCode = Exclude<keyof typeof ExitCode, "OK" | "INTERNAL">;

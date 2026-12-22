@@ -92,6 +92,7 @@ export async function runAuth(opts: AuthOptions): Promise<AuthReport> {
         const ids: string[] = [];
         const rlHeaders = new Set<string>();
         let saw429 = false;
+        let onlyNotFoundOrMethodNotAllowed = true;
         let done = 0;
         for (let i = 1; i <= attempts; i++) {
           if (f.remaining() <= 0) break;
@@ -100,6 +101,7 @@ export async function runAuth(opts: AuthOptions): Promise<AuthReport> {
           const out = await f.get(url, id);
           if (!out.ok) break;
           done++;
+          if (out.got.status !== 404 && out.got.status !== 405) onlyNotFoundOrMethodNotAllowed = false;
           if (out.got.status === 429) saw429 = true;
           for (const h of Object.keys(out.got.headers)) {
             if (/^(?:retry-after|x-ratelimit-|ratelimit-)/i.test(h)) rlHeaders.add(h.toLowerCase());
@@ -107,7 +109,7 @@ export async function runAuth(opts: AuthOptions): Promise<AuthReport> {
           if (saw429) break;
         }
         rateLimits.push({ url, attempts: done, saw429, rateLimitHeaders: [...rlHeaders].sort(), correlationIds: ids });
-        if (!saw429 && rlHeaders.size === 0 && done >= 2) {
+        if (!saw429 && rlHeaders.size === 0 && done >= 2 && !onlyNotFoundOrMethodNotAllowed) {
           findings.push({
             id: `auth.rl.missing.${rateLimits.length}`,
             category: "rate_limit",

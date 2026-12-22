@@ -6,6 +6,10 @@ function escHtml(s: string): string {
   return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
 
+function escMdCell(s: string): string {
+  return s.replace(/\|/g, "\\|").replace(/\r?\n/g, " ");
+}
+
 export function renderMarkdown(r: AuditReport): string {
   const lines: string[] = [];
   lines.push(`# Stranger Test — Security Audit Report`);
@@ -31,7 +35,7 @@ export function renderMarkdown(r: AuditReport): string {
     lines.push(`| ID | Severity | Grade | CWE | Phase | Object | Title |`);
     lines.push(`|---|---|---|---|---|---|---|`);
     for (const f of r.findings) {
-      lines.push(`| ${f.id} | **${f.severity.toUpperCase()}** | ${f.grade} | ${f.cwe} | ${f.phase} | \`${f.object}\` | ${f.title} |`);
+      lines.push(`| ${f.id} | **${f.severity.toUpperCase()}** | ${f.grade} | ${f.cwe} | ${f.phase} | \`${escMdCell(f.object)}\` | ${escMdCell(f.title)} |`);
     }
     lines.push(``);
     for (const f of r.findings) {
@@ -81,6 +85,18 @@ export function renderHtml(r: AuditReport): string {
 </tr>`,
     )
     .join("\n");
+  const detailCards = r.findings
+    .map(
+      (f) => `<article class="finding">
+<h3>${escHtml(f.id)} &mdash; ${escHtml(f.title)}</h3>
+<p><strong>Severity:</strong> ${escHtml(f.severity.toUpperCase())}${f.hardCapApplied ? ` (hard cap: ${escHtml(f.hardCapApplied)})` : ""} &middot; <strong>Grade:</strong> ${escHtml(f.grade)} &middot; <strong>CWE:</strong> ${escHtml(f.cwe)} &middot; <strong>Auth required:</strong> ${escHtml(f.authRequired)}</p>
+<p><strong>Object:</strong> <code>${escHtml(f.object)}</code>${f.rowCountEstimate !== undefined ? ` (~${f.rowCountEstimate} rows)` : ""}</p>
+<p><strong>Impact:</strong> ${escHtml(f.impact)}</p>
+${f.remediation ? `<p><strong>Remediation:</strong> ${escHtml(f.remediation)}</p>` : ""}
+${f.reproductionCurl ? `<pre><code>${escHtml(f.reproductionCurl)}</code></pre>` : ""}
+</article>`,
+    )
+    .join("\n");
   const notTested = r.notTested.map((n) => `<li>${escHtml(n)}</li>`).join("\n");
   const ledger = r.appendix.ledgerHead
     ? `<li><strong>Evidence Ledger Head:</strong> seq ${r.appendix.ledgerHead.seq} &middot; <code>${escHtml(r.appendix.ledgerHead.sha256)}</code></li>`
@@ -98,6 +114,8 @@ th, td { border: 1px solid #ddd; padding: .45rem .6rem; text-align: left; vertic
 th { background: #f5f5f5; }
 code { background: #f4f4f4; padding: .1rem .3rem; border-radius: 3px; font-size: .88em; }
 .summary { background: #fafafa; border: 1px solid #e5e5e5; padding: 1rem 1.2rem; border-radius: 6px; }
+.finding { border: 1px solid #e5e5e5; border-radius: 6px; padding: .8rem 1.1rem; margin: .9rem 0; break-inside: avoid; }
+pre { background: #f4f4f4; padding: .75rem; border-radius: 4px; overflow-x: auto; font-size: .85em; }
 </style>
 </head>
 <body>
@@ -119,6 +137,7 @@ code { background: #f4f4f4; padding: .1rem .3rem; border-radius: 3px; font-size:
 <thead><tr><th>ID</th><th>Severity</th><th>Grade</th><th>CWE</th><th>Object</th><th>Title</th></tr></thead>
 <tbody>${rows}</tbody>
 </table>
+${detailCards}
 <h2>Not Tested</h2>
 <ul>${notTested}</ul>
 <h2>Scope Appendix</h2>

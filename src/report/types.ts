@@ -41,6 +41,7 @@ export interface AuditReport {
   schema: 1;
   tool: string;
   generatedAt: string;
+  phasesRun?: ReportFinding["phase"][];
   executiveSummary: {
     headline: string;
     strangerCanRead: number;

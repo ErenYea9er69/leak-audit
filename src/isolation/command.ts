@@ -1,4 +1,4 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { resolve } from "node:path";
 import { ExitCode, StrangerTestError, UsageError } from "../errors.js";
 import type { Guard } from "../guard.js";
@@ -60,8 +60,11 @@ export async function isolateCommand(
   let inventory: Inventory | undefined;
   if (inventoryPath !== undefined) {
     try {
+      const st = statSync(inventoryPath);
+      if (st.size > 32 * 1024 * 1024) throw new UsageError(`inventory file ${inventoryPath} exceeds 32 MiB`);
       inventory = JSON.parse(readFileSync(inventoryPath, "utf8")) as Inventory;
     } catch (e) {
+      if (e instanceof UsageError) throw e;
       throw new UsageError(`cannot read inventory file ${inventoryPath}: ${(e as Error).message}`);
     }
   }
@@ -92,5 +95,8 @@ export async function isolateCommand(
   say(`evidence          ${ledger.dir} (run verify to check the ledger)`);
 
   if (report.aborted !== undefined) return ExitCode[report.aborted.code as keyof typeof ExitCode] ?? ExitCode.INTERNAL;
+  if (report.summary.tested === 0 && report.roles.some((r) => r.status === "rejected")) {
+    throw new StrangerTestError("TRANSPORT", "all role credentials were rejected; nothing was tested");
+  }
   return ExitCode.OK;
 }

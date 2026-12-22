@@ -62,7 +62,7 @@ export function cweForPhaseCode(phase: ReportFinding["phase"], code: string): st
   }
   if (phase === "internals") {
     if (code === "0013" || code === "0007") return "CWE-862";
-    if (code === "0010" || code === "0016") return "CWE-276";
+    if (code === "0010" || code === "0016") return "CWE-862";
     if (code === "0011") return "CWE-426";
     if (code.includes("secret")) return "CWE-798";
     return "CWE-284";

@@ -184,7 +184,8 @@ export interface SqlAnalysisResult {
   findings: InternalsFinding[];
 }
 
-export function analyzeSqlFiles(files: readonly SqlFileInput[]): SqlAnalysisResult {
+export function analyzeSqlFiles(files: readonly SqlFileInput[], opts?: { exposedSchemas?: readonly string[] }): SqlAnalysisResult {
+  const EXPOSED_SCHEMAS = new Set((opts?.exposedSchemas ?? ["public"]).map((s) => s.toLowerCase()));
   const tables = new Map<string, TableState>();
   const views = new Map<string, ViewEntry>();
   const functions = new Map<string, FunctionEntry>();
@@ -338,7 +339,7 @@ export function analyzeSqlFiles(files: readonly SqlFileInput[]): SqlAnalysisResu
       const createView = new RegExp(`^CREATE\\s+(?:OR\\s+REPLACE\\s+)?(?:TEMP(?:ORARY)?\\s+)?VIEW\\s+(${IDENT_TOKEN})\\b`, "i").exec(text);
       if (createView !== null && !/^CREATE\s+(?:OR\s+REPLACE\s+)?TEMP/i.test(text)) {
         const { schema, name } = splitQualified(createView[1]!);
-        const securityInvoker = /WITH\s*\([^)]*\bsecurity_invoker\s*=\s*(?:true|on|1)\b/i.test(text);
+        const securityInvoker = /WITH\s*\([^)]*\bsecurity_invoker(?:\s*=\s*(?:true|on|1))?\s*(?:,|\))/i.test(text);
         views.set(`${schema}.${name}`, {
           schema,
           name,
@@ -356,7 +357,7 @@ export function analyzeSqlFiles(files: readonly SqlFileInput[]): SqlAnalysisResu
       if (alterView !== null) {
         const { schema, name } = splitQualified(alterView[1]!);
         const v = views.get(`${schema}.${name}`);
-        if (v !== undefined && /\bsecurity_invoker\s*=\s*(?:true|on|1)\b/i.test(alterView[2]!)) v.securityInvoker = true;
+        if (v !== undefined && /\bsecurity_invoker(?:\s*=\s*(?:true|on|1))?(?:\s*,|\s*$)/i.test(alterView[2]!)) v.securityInvoker = true;
         continue;
       }
 
@@ -460,20 +461,62 @@ export function analyzeSqlFiles(files: readonly SqlFileInput[]): SqlAnalysisResu
         continue;
       }
 
+      // ALTER FUNCTION ... SET search_path = ...
+      const alterFn = new RegExp(`^ALTER\\s+FUNCTION\\s+(${IDENT_TOKEN})\\s*\\([^)]*\\)\\s+SET\\s+search_path\\s*(?:=|TO)\\s*([^;\\n]+)`, "i").exec(text);
+      if (alterFn !== null) {
+        const { schema, name } = splitQualified(alterFn[1]!);
+        const fn = functions.get(`${schema}.${name}`);
+        if (fn !== undefined) {
+          fn.searchPathPinned = true;
+          fn.searchPath = alterFn[2]!.trim();
+        }
+        continue;
+      }
+
+      // GRANT ... ON ALL TABLES IN SCHEMA ...
+      const grantAll = /^GRANT\s+(.+?)\s+ON\s+ALL\s+(TABLES|SEQUENCES|FUNCTIONS)\s+IN\s+SCHEMA\s+([A-Za-z_][A-Za-z0-9_$]*)\s+TO\s+(.+)$/i.exec(text);
+      if (grantAll !== null) {
+        const privileges = grantAll[1]!.split(",").map((p) => p.trim().toUpperCase());
+        const onWhat = grantAll[2]!.toLowerCase();
+        const schema = unquoteIdent(grantAll[3]!);
+        const grantees = grantAll[4]!.split(",").map((g) => unquoteIdent(g));
+        for (const grantee of grantees) {
+          grants.push({ objectKind: "schema", object: `${schema}.* (${onWhat})`, privileges, grantee, file: file.name, line });
+          if (["anon", "public"].includes(grantee) && (privileges.includes("ALL") || privileges.includes("ALL PRIVILEGES") || privileges.includes("TRUNCATE"))) {
+            addFinding({
+              category: "grant_hygiene",
+              severity: "high",
+              code: "overbroad_grant",
+              title: `Overbroad GRANT (${privileges.join(", ")}) on ALL ${onWhat} in schema ${schema} to ${grantee}`,
+              object: `${schema}.*`,
+              detail: `${grantee} receives ${privileges.join(", ")} on all ${onWhat} in schema ${schema}.`,
+              file: file.name,
+              line,
+              remediation: "Revoke broad grants from anon/public and grant access explicitly per object.",
+            });
+          }
+        }
+        continue;
+      }
+
       // REVOKE
-      const revokeMatch = new RegExp(`^REVOKE\\s+.+?\\s+ON\\s+(?:(TABLE|FUNCTION)\\s+)?(${IDENT_TOKEN}(?:\\s*\\([^)]*\\))?)\\s+FROM\\s+(.+)$`, "i").exec(text);
+      const revokeMatch = new RegExp(`^REVOKE\\s+(.+?)\\s+ON\\s+(?:(TABLE|FUNCTION)\\s+)?(${IDENT_TOKEN}(?:\\s*\\([^)]*\\))?)\\s+FROM\\s+(.+)$`, "i").exec(text);
       if (revokeMatch !== null) {
-        const kindWord = (revokeMatch[1] ?? "TABLE").toLowerCase();
-        const objRaw = revokeMatch[2]!.replace(/\([^)]*\)/, "").trim();
+        const privs = revokeMatch[1]!.split(",").map((p) => p.trim().toUpperCase());
+        const kindWord = (revokeMatch[2] ?? "TABLE").toLowerCase();
+        const objRaw = revokeMatch[3]!.replace(/\([^)]*\)/, "").trim();
         const { schema, name } = splitQualified(objRaw);
         const key = `${schema}.${name}`;
-        const targets = revokeMatch[3]!.split(",").map((r) => unquoteIdent(r));
+        const targets = revokeMatch[4]!.split(",").map((r) => unquoteIdent(r));
         if (kindWord === "function") {
           const fn = functions.get(key);
-          if (fn !== undefined) for (const r of targets) if (!fn.revokedFrom.includes(r)) fn.revokedFrom.push(r);
+          if (fn !== undefined && (privs.includes("EXECUTE") || privs.includes("ALL") || privs.includes("ALL PRIVILEGES"))) {
+            for (const r of targets) if (!fn.revokedFrom.includes(r)) fn.revokedFrom.push(r);
+          }
         } else {
           const v = views.get(key);
-          if (v !== undefined && (targets.includes("anon") || targets.includes("public"))) v.revokedFromPublicApi = true;
+          const revokesRead = privs.includes("ALL") || privs.includes("ALL PRIVILEGES") || privs.includes("SELECT");
+          if (v !== undefined && revokesRead && (targets.includes("anon") || targets.includes("public"))) v.revokedFromPublicApi = true;
         }
       }
     }

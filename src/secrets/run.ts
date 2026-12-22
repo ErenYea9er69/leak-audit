@@ -109,6 +109,7 @@ export function runSecrets(opts: SecretsOptions): SecretsReport {
   }
 
   // Git history exposure window (oldest -> newest)
+  const lastAction = new Map<string, "add" | "remove">();
   const ordered = [...historyEntries].sort((a, b) => a.date.localeCompare(b.date));
   for (const entry of ordered) {
     const addedLines: string[] = [];
@@ -122,9 +123,12 @@ export function runSecrets(opts: SecretsOptions): SecretsReport {
     for (const h of added.hits) {
       noteHit(h);
       const win = exposuresMap.get(h.fingerprint);
-      if (win !== undefined && win.firstSeenCommit === undefined) {
-        win.firstSeenCommit = entry.commit;
-        win.firstSeenDate = entry.date;
+      if (win !== undefined) {
+        if (win.firstSeenCommit === undefined) {
+          win.firstSeenCommit = entry.commit;
+          win.firstSeenDate = entry.date;
+        }
+        lastAction.set(h.fingerprint, "add");
       }
     }
     const removed = scanTextForSecrets(`commit:${entry.commit}`, removedLines.join("\n"), "git_history", startedAt);
@@ -135,8 +139,14 @@ export function runSecrets(opts: SecretsOptions): SecretsReport {
       if (win !== undefined) {
         win.removedInCommit = entry.commit;
         win.removedDate = entry.date;
+        lastAction.set(h.fingerprint, "remove");
       }
     }
+  }
+
+  for (const [fp, action] of lastAction) {
+    const win = exposuresMap.get(fp);
+    if (win !== undefined && action === "add") win.stillPresent = true;
   }
 
   const exposures = [...exposuresMap.values()].map((e) => ({

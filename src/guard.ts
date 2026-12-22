@@ -272,9 +272,13 @@ export function createGuard(scope: Scope, opts: GuardOptions = {}): Guard {
       if (canaryTable(u) === null) {
         throw new ActionNotAllowedError(`${method} rejected: ${u.pathname} is not a declared canary table`);
       }
-      // An unfiltered PATCH or DELETE touches every row in the table. Make the caller say which row.
-      if ((method === "PATCH" || method === "DELETE") && ![...u.searchParams.keys()].some((k) => !NON_FILTER_PARAMS.has(k))) {
-        throw new ActionNotAllowedError(`${method} on a canary table needs a row filter such as id=eq.<value>; without one it would change every row`);
+      // An unfiltered PATCH or DELETE (or trivial always-true filter like id=not.is.null) touches every row in the table.
+      if (method === "PATCH" || method === "DELETE") {
+        const filters = [...u.searchParams.entries()].filter(([k]) => !NON_FILTER_PARAMS.has(k));
+        const hasSafeFilter = filters.some(([, v]) => !/^(?:not\.is\.null|neq\.|is\.not\.null)/i.test(v));
+        if (!hasSafeFilter) {
+          throw new ActionNotAllowedError(`${method} on a canary table needs a narrow row filter such as id=eq.<value>; broad/missing filters would change every row`);
+        }
       }
       return;
     }
@@ -359,6 +363,7 @@ export function createGuard(scope: Scope, opts: GuardOptions = {}): Guard {
     assertQuerySafe(url);
     assertAction(method, url, req.body);
     assertLimit(method, url);
+    if (req.body !== undefined) assertNoSecretKey(req.body, "request body");
     const headers = buildHeaders(req.headers, method);
     return { method, url: url.href, headers, ...(req.body !== undefined ? { body: req.body } : {}) };
   }

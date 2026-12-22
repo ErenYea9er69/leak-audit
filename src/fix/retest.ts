@@ -3,7 +3,7 @@ import type { RetestDiff, RetestDiffEntry } from "./types.js";
 
 // Deterministic before/after retest differ across AuditReports.
 
-const findingKey = (f: ReportFinding): string => `${f.phase}\u0000${f.object}\u0000${f.cwe}`;
+const findingKey = (f: ReportFinding): string => `${f.phase}\u0000${f.object}\u0000${f.cwe}\u0000${f.title}`;
 
 export function diffReports(before: AuditReport, after: AuditReport): RetestDiff {
   const beforeMap = new Map<string, ReportFinding>();
@@ -11,12 +11,22 @@ export function diffReports(before: AuditReport, after: AuditReport): RetestDiff
   for (const f of before.findings) beforeMap.set(findingKey(f), f);
   for (const f of after.findings) afterMap.set(findingKey(f), f);
 
+  const afterPhases = after.phasesRun !== undefined ? new Set(after.phasesRun) : null;
   const entries: RetestDiffEntry[] = [];
 
   for (const [key, f] of beforeMap) {
     const next = afterMap.get(key);
     if (next === undefined) {
-      entries.push({ key: key.replace(/\u0000/g, ":"), status: f.grade === "UNVERIFIED" ? "INCONCLUSIVE" : "FIXED", phase: f.phase, object: f.object, cwe: f.cwe, severity: f.severity, title: f.title });
+      const phaseSkipped = afterPhases !== null && afterPhases.size > 0 && !afterPhases.has(f.phase);
+      entries.push({
+        key: key.replace(/\u0000/g, ":"),
+        status: f.grade === "UNVERIFIED" || phaseSkipped ? "INCONCLUSIVE" : "FIXED",
+        phase: f.phase,
+        object: f.object,
+        cwe: f.cwe,
+        severity: f.severity,
+        title: f.title,
+      });
     } else {
       entries.push({ key: key.replace(/\u0000/g, ":"), status: "STILL_OPEN", phase: next.phase, object: next.object, cwe: next.cwe, severity: next.severity, title: next.title });
     }

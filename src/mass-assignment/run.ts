@@ -22,7 +22,7 @@ import { VERSION } from "../version.js";
 import type { ExposureFieldResult, FieldInjectionResult, MassAssignmentReport, MassAssignmentResult } from "./types.js";
 
 const isRecord = (v: unknown): v is Record<string, unknown> => typeof v === "object" && v !== null && !Array.isArray(v);
-const FATAL = [BudgetExceededError, KillSwitchError, LedgerCorruptError, LedgerWriteError, WindowExpiredError, WindowNotOpenError] as const;
+const FATAL = [BudgetExceededError, KillSwitchError, LedgerCorruptError, LedgerWriteError, RedactionError, WindowExpiredError, WindowNotOpenError] as const;
 
 interface ResponseSummary {
   status: number | null;
@@ -105,8 +105,24 @@ function sensitiveCategories(table: string, field: string): string[] {
   return categoriesForColumn(field, signals);
 }
 
-function escapeRegExp(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+function collectStrings(value: unknown, out: Set<string>, depth = 0): void {
+  if (depth > 8) return;
+  if (typeof value === "string") {
+    if (value.length >= 8) out.add(value);
+  } else if (Array.isArray(value)) {
+    for (const item of value) collectStrings(item, out, depth + 1);
+  } else if (isRecord(value)) {
+    for (const item of Object.values(value)) collectStrings(item, out, depth + 1);
+  }
+}
+
+function sqlStateFromBody(body: string): string | undefined {
+  try {
+    const parsed = JSON.parse(body) as Record<string, unknown>;
+    return typeof parsed?.["code"] === "string" ? parsed["code"] : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 function scanExposure(report: AnonReport | undefined, bundles: readonly { name: string; content: string }[] | undefined): ExposureFieldResult[] {
@@ -123,7 +139,8 @@ function scanExposure(report: AnonReport | undefined, bundles: readonly { name: 
         if (categories.length === 0) continue;
         let reference: ExposureFieldResult["bundleReference"] = "not_checked";
         if (bundles !== undefined && bundles.length > 0) {
-          const pattern = new RegExp(`(?:\\b${escapeRegExp(field)}\\b|["']${escapeRegExp(field)}["'])`);
+          const esc = field.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          const pattern = new RegExp(`(?:\\.?\\b${esc}\\s*:|\\.\\s*${esc}\\b|\\?\\.\\s*${esc}\\b|\\[["']${esc}["']\\])`);
           reference = bundles.some((bundle) => pattern.test(bundle.content)) ? "found" : "not_found";
         }
         out.push({ schema: typeof resource.schema === "string" ? resource.schema : "public", table, field, sensitive: true, categories, bundleReference: reference });
@@ -308,9 +325,18 @@ async function runTarget(opts: MassAssignmentOptions, target: MassAssignmentTarg
   const fields = [...fieldResults.values()];
   const hasPersisted = fields.some((f) => f.verdict === "PERSISTED");
   const hasUnknown = fields.some((f) => f.verdict === "INCONCLUSIVE");
+  const writeCode = sqlStateFromBody(write.body);
+  const authDeniedUnproven = (write.status === 401 || write.status === 403) && writeCode !== "42501";
   const verdict: MassAssignmentResult["verdict"] = hasPersisted
     ? "VULNERABLE"
-    : hasUnknown || cleanup === "failed" || write.status === null || write.status === 429 || write.status >= 500 || write.status < 200 || write.status >= 300 && write.status < 400
+    : hasUnknown ||
+        authDeniedUnproven ||
+        cleanup === "failed" ||
+        write.status === null ||
+        write.status === 429 ||
+        write.status >= 500 ||
+        write.status < 200 ||
+        (write.status >= 300 && write.status < 400)
       ? "INCONCLUSIVE"
       : "PROTECTED";
   return {
@@ -323,7 +349,11 @@ async function runTarget(opts: MassAssignmentOptions, target: MassAssignmentTarg
     fields,
     cleanup,
     correlationIds: ids,
-    ...(cleanup === "failed" ? { caveat: "one or more changed canary fields could not be restored and independently verified" } : {}),
+    ...(cleanup === "failed"
+      ? { caveat: "one or more changed canary fields could not be restored and independently verified" }
+      : authDeniedUnproven
+        ? { caveat: "PATCH returned 401/403 without SQLSTATE 42501; refusing to mark PROTECTED (possible expired JWT or WAF block)" }
+        : {}),
   };
 }
 
@@ -353,7 +383,7 @@ export async function runMassAssignment(opts: MassAssignmentOptions): Promise<Ma
     tool: `stranger-test/${VERSION}`,
     startedAt: new Date(startedAt).toISOString(),
     finishedAt: new Date(now()).toISOString(),
-    complete: results.length > 0 && results.every((r) => r.verdict !== "INCONCLUSIVE"),
+    complete: results.length > 0 && results.every((r) => r.verdict !== "INCONCLUSIVE" && r.cleanup !== "failed" && r.cleanup !== "unknown"),
     requests: { attempted: budget.spent, cap: budget.cap },
     ...(opts.ledger !== undefined ? { ledgerHead: opts.ledger.head() } : {}),
     summary,
@@ -384,7 +414,7 @@ function sanitizeMassAssignmentReport(report: MassAssignmentReport, redactor: Re
   }
   for (const target of config.massAssignment) {
     const forbidden = new Set<string>([target.recordId, target.ownerId]);
-    for (const value of Object.values(target.injected)) if (typeof value === "string" && value.length >= 8) forbidden.add(value);
+    collectStrings(target.injected, forbidden);
     for (const value of forbidden) if (value.length >= 8 && text.includes(value)) throw new RedactionError("canary row value reached Phase 6 report; nothing was written");
   }
   if (JSON.stringify(walk(clean)) !== text) throw new RedactionError("Phase 6 report was not stable under redaction; nothing was written");

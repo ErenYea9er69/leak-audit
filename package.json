@@ -3,6 +3,7 @@
   "version": "0.7.1",
   "description": "Stranger Test audit. Phases 1-3: scope guard, evidence and recon. Phase 4: anonymous access. Phase 5: account isolation. Phase 6: canary-only property and mass-assignment checks.",
   "type": "module",
+  "private": true,
   "license": "UNLICENSED",
   "bin": {
     "stranger-test": "dist/src/cli.js"
@@ -39,7 +40,7 @@
     "test:review": "npm run build && node --test dist/test/review-fixes.test.js"
   },
   "dependencies": {
-    "zod": "^4.6.7"
+    "zod": "4.6.7"
   },
   "devDependencies": {
     "@types/node": "^22.20.8",

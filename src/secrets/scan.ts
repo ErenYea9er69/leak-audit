@@ -15,24 +15,28 @@ interface PatternRule {
 }
 
 const RULES: readonly PatternRule[] = [
-  // Critical secrets
-  { provider: "supabase", kind: "supabase_secret_key", classification: "secret", severity: "critical", re: /(?<![A-Za-z0-9_-])sb_secret_[A-Za-z0-9_-]{12,}/g },
-  { provider: "stripe", kind: "stripe_secret_key_live", classification: "secret", severity: "critical", re: /(?<![A-Za-z0-9_])(?:sk_live_|rk_live_)[A-Za-z0-9]{16,}/g },
-  { provider: "stripe", kind: "stripe_secret_key_test", classification: "secret", severity: "medium", re: /(?<![A-Za-z0-9_])(?:sk_test_|rk_test_)[A-Za-z0-9]{16,}/g },
-  { provider: "openai", kind: "openai_api_key", classification: "secret", severity: "critical", re: /(?<![A-Za-z0-9_-])sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{24,}/g },
-  { provider: "anthropic", kind: "anthropic_api_key", classification: "secret", severity: "critical", re: /(?<![A-Za-z0-9_-])sk-ant-[A-Za-z0-9_-]{20,}/g },
-  { provider: "aws", kind: "aws_access_key_id", classification: "secret", severity: "critical", re: /(?<![A-Z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Z0-9])/g },
-  { provider: "github", kind: "github_token", classification: "secret", severity: "critical", re: /(?<![A-Za-z0-9_])(?:ghp_|gho_|ghs_|ghu_|github_pat_)[A-Za-z0-9_]{20,}/g },
-  { provider: "slack", kind: "slack_token", classification: "secret", severity: "high", re: /(?<![A-Za-z0-9-])xox[baprs]-[A-Za-z0-9-]{20,}/g },
-  { provider: "database", kind: "database_url_with_credentials", classification: "secret", severity: "critical", re: /(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis(?:s)?):\/\/[^/\s:@"'`]+:[^/\s@"'`]+@[^/\s"'`]+/gi },
+    // Critical secrets
+    { provider: "supabase", kind: "supabase_secret_key", classification: "secret", severity: "critical", re: /(?<![A-Za-z0-9_-])sb_secret_[A-Za-z0-9_-]{12,}/g },
+    { provider: "supabase", kind: "supabase_access_token", classification: "secret", severity: "critical", re: /(?<![A-Za-z0-9_-])sbp_[a-f0-9]{20,}/gi },
+    { provider: "stripe", kind: "stripe_secret_key_live", classification: "secret", severity: "critical", re: /(?<![A-Za-z0-9_])(?:sk_live_|rk_live_)[A-Za-z0-9]{16,}/g },
+    { provider: "stripe", kind: "stripe_secret_key_test", classification: "secret", severity: "medium", re: /(?<![A-Za-z0-9_])(?:sk_test_|rk_test_)[A-Za-z0-9]{16,}/g },
+    { provider: "openai", kind: "openai_api_key", classification: "secret", severity: "critical", re: /(?<![A-Za-z0-9_-])sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{24,}/g },
+    { provider: "anthropic", kind: "anthropic_api_key", classification: "secret", severity: "critical", re: /(?<![A-Za-z0-9_-])sk-ant-[A-Za-z0-9_-]{20,}/g },
+    { provider: "aws", kind: "aws_access_key_id", classification: "secret", severity: "critical", re: /(?<![A-Z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Z0-9])/g },
+    { provider: "github", kind: "github_token", classification: "secret", severity: "critical", re: /(?<![A-Za-z0-9_])(?:ghp_|gho_|ghs_|ghu_|github_pat_)[A-Za-z0-9_]{20,}/g },
+    { provider: "slack", kind: "slack_token", classification: "secret", severity: "high", re: /(?<![A-Za-z0-9-])xox[baprs]-[A-Za-z0-9-]{20,}/g },
+    { provider: "sendgrid", kind: "sendgrid_api_key", classification: "secret", severity: "high", re: /(?<![A-Za-z0-9_])SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}/g },
+    { provider: "resend", kind: "resend_api_key", classification: "secret", severity: "high", re: /(?<![A-Za-z0-9_])re_[A-Za-z0-9_]{24,}/g },
+    { provider: "pem", kind: "private_key_pem", classification: "secret", severity: "critical", re: /-----BEGIN (?:RSA |EC |DSA |OPENSSH |PGP )?PRIVATE KEY-----/g },
+    { provider: "database", kind: "database_url_with_credentials", classification: "secret", severity: "critical", re: /(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis(?:s)?):\/\/[^/\s:@"'`]+:[^/\s@"'`]+@[^/\s"'`]+/gi },
 
-  // Expected public / publishable keys & identifiers (suppressed from secret alerts)
-  { provider: "supabase", kind: "supabase_publishable_key", classification: "publishable", severity: "info", re: /(?<![A-Za-z0-9_-])sb_publishable_[A-Za-z0-9_-]{12,}/g },
-  { provider: "stripe", kind: "stripe_publishable_key", classification: "publishable", severity: "info", re: /(?<![A-Za-z0-9_])pk_(?:live|test)_[A-Za-z0-9]{16,}/g },
-  { provider: "posthog", kind: "posthog_project_key", classification: "publishable", severity: "info", re: /(?<![A-Za-z0-9_])phc_[A-Za-z0-9]{20,}/g },
-  { provider: "google_analytics", kind: "ga4_measurement_id", classification: "identifier", severity: "info", re: /(?<![A-Za-z0-9])G-[A-Z0-9]{8,12}(?![A-Za-z0-9])/g },
-  { provider: "google_tag_manager", kind: "gtm_container_id", classification: "identifier", severity: "info", re: /(?<![A-Za-z0-9])GTM-[A-Z0-9]{4,8}(?![A-Za-z0-9])/g },
-];
+    // Expected public / publishable keys & identifiers (suppressed from secret alerts)
+    { provider: "supabase", kind: "supabase_publishable_key", classification: "publishable", severity: "info", re: /(?<![A-Za-z0-9_-])sb_publishable_[A-Za-z0-9_-]{12,}/g },
+    { provider: "stripe", kind: "stripe_publishable_key", classification: "publishable", severity: "info", re: /(?<![A-Za-z0-9_])pk_(?:live|test)_[A-Za-z0-9]{16,}/g },
+    { provider: "posthog", kind: "posthog_project_key", classification: "publishable", severity: "info", re: /(?<![A-Za-z0-9_])phc_[A-Za-z0-9]{20,}/g },
+    { provider: "google_analytics", kind: "ga4_measurement_id", classification: "identifier", severity: "info", re: /(?<![A-Za-z0-9])G-[A-Z0-9]{8,12}(?![A-Za-z0-9])/g },
+    { provider: "google_tag_manager", kind: "gtm_container_id", classification: "identifier", severity: "info", re: /(?<![A-Za-z0-9])GTM-[A-Z0-9]{4,8}(?![A-Za-z0-9])/g },
+  ];
 
 const JWT_RE = /(?<![A-Za-z0-9_-])eyJ[A-Za-z0-9_-]{5,}\.eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*/g;
 

@@ -22,6 +22,7 @@ export interface InternalsOptions {
   sqlFiles?: readonly SqlFileInput[];
   serverFiles?: readonly SourceFileInput[];
   anonReport?: AnonReport;
+  exposedSchemas?: readonly string[];
   now?: () => number;
 }
 
@@ -108,7 +109,7 @@ export function runInternals(opts: InternalsOptions): InternalsReport {
   }
 
   const sqlFiles = opts.sqlFiles ?? [];
-  const sql = sqlFiles.length > 0 ? analyzeSqlFiles(sqlFiles) : { rlsCoverage: [], views: [], functions: [], grants: [], findings: [] };
+  const sql = sqlFiles.length > 0 ? analyzeSqlFiles(sqlFiles, { exposedSchemas: opts.exposedSchemas ?? ["public"] }) : { rlsCoverage: [], views: [], functions: [], grants: [], findings: [] };
   if (sqlFiles.length > 0) findings.push(...sql.findings);
   else notTested.push("No SQL migration or schema dump files were supplied; RLS/view/function/grant analysis was skipped.");
 

@@ -314,3 +314,29 @@ test("more platform hosts are never touched: other Supabase domains, identity pr
   }
   assert.equal(env.calls.length, 0);
 });
+
+test("kill switch and window expiration triggered during pacing sleep stop the request (G-31)", async () => {
+  const env1 = fakeEnv();
+  const scope1 = parseScope(scopeObject({ limits: { max_requests: 5, max_requests_per_second: 1 } }));
+  let g1!: ReturnType<typeof createGuard>;
+  g1 = createGuard(scope1, {
+    transport: env1.options().transport,
+    now: env1.now,
+    sleep: async () => { g1.kill("mid-sleep-stop"); },
+  });
+  await g1.request({ url: OK_READ });
+  await assert.rejects(g1.request({ url: OK_READ }), (e) => e instanceof KillSwitchError && e.exitCode === 25);
+  assert.equal(env1.calls.length, 1);
+
+  const env2 = fakeEnv();
+  const scope2 = parseScope(scopeObject({ limits: { max_requests: 5, max_requests_per_second: 1 } }));
+  let currentNow = env2.now();
+  const g2 = createGuard(scope2, {
+    transport: env2.options().transport,
+    now: () => currentNow,
+    sleep: async () => { currentNow = Date.parse(scope2.window.end) + 1000; },
+  });
+  await g2.request({ url: OK_READ });
+  await assert.rejects(g2.request({ url: OK_READ }), (e) => e instanceof WindowExpiredError && e.exitCode === 14);
+  assert.equal(env2.calls.length, 1);
+});
