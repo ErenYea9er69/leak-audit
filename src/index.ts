@@ -116,3 +116,15 @@ export type {
   SecretsReport,
   TextInputFile,
 } from "./secrets/types.js";
+export { runAuth, summarizeAuth } from "./auth/run.js";
+export type { AuthOptions } from "./auth/run.js";
+export { analyzeBundleTokenStorage, analyzeCacheHeaders, analyzeServerJwtAndAuth, analyzeSetCookieHeaders } from "./auth/checks.js";
+export type { AuthSourceFile } from "./auth/checks.js";
+export type {
+  AuthCategory,
+  AuthFinding,
+  AuthReport,
+  AuthSeverity,
+  CookieCheckResult,
+  RateLimitCheckResult,
+} from "./auth/types.js";

@@ -150,14 +150,15 @@ Legend from spec: `B` = URL only · `R` = repo/DB access · `P` = test accounts/
 - [x] **CLI & exports:** `stranger-test secrets <scope.json> [--bundle <file-or-dir>]... [--repo <file-or-dir>]... [--history <json-file>] [--out <file>]` + `src/index.ts` exports + `npm run test:phase9`.
 - [x] **Tests (`test/secrets-e2e.test.ts`, `test/secrets-no-direct-network.test.ts`):** Verified against the real Vite bundle (`index-CWDGZ6G-.js`), dynamically constructed non-real secret fixtures, real HS256 JWTs, git history windows, zero raw secret leakage, and AST network tripwire (**13/13 passing**).
 
-### Phase 10 — Auth & Session (`B`, `R`)
+### Phase 10 — Auth & Session (`B`, `R`) — **IMPLEMENTED (cookie/cache/JWT/middleware-only/rate-limit verified)**
 *Goal: Catch broken session handling, JWT flaws, auth bypasses, and missing abuse controls.*
-- [ ] **Cookie / token check (`B`):** Inspect `Set-Cookie` flags (`HttpOnly`, `Secure`, `SameSite`), check bundle code for auth tokens stored in `localStorage`/`sessionStorage`, and verify `Cache-Control` headers on private pages/endpoints. (Note: response headers in ledger drop `Set-Cookie` value; analyze flags in memory before redaction.)
-- [ ] **JWT validation check (`R`):** Audit server code for signature verification, `alg` (`none`/confusion), `aud`, `iss`, `exp`, and trusting unverified/client-supplied claims (`decode` vs `verify`, `user_metadata` authz).
-- [ ] **Reset-flow probe (`B`):** Check password-reset token expiry, single-use enforcement, reuse refusal, user enumeration differences, and `Host`-header poisoning (strictly against authorized staging/canary account).
-- [ ] **Rate-limit probe (`B`):** Bounded rate-limit checks on login, reset, OTP, and signup strictly within the scope's request cap and RPS ceiling.
-- [ ] **Middleware-only auth check (`R`):** Verify each route handler, API endpoint, and Server Action re-checks authentication/authorization instead of relying solely on Next.js middleware.
-- [ ] **Real-data tests:** Real HTTP responses, real Next.js/server route fixtures, and real JWT verification edge cases.
+- [x] **Cookie / token check (`src/auth/checks.ts`, `src/auth/run.ts`):** Inspects `Set-Cookie` flags (`HttpOnly`, `Secure`, `SameSite`) in memory without storing cookie values, scans JS bundles for tokens in `localStorage`/`sessionStorage`, and verifies `Cache-Control` headers on private pages.
+- [x] **JWT validation check (`src/auth/checks.ts`):** Audits server code for `jwt.decode`/`decodeJwt` without verification, weak options (`alg: "none"`, `ignoreExpiration: true`), and trusting `user_metadata` claims.
+- [x] **Rate-limit probe (`src/auth/run.ts`):** Bounded sequential GET rate-limit checks strictly within `maxRequests`, inspecting HTTP `429` and `Retry-After`/`RateLimit-*` headers.
+- [x] **Middleware-only auth check (`src/auth/checks.ts`):** Flags route handlers and Server Actions performing backend/DB access without an inline auth check.
+- [x] **CLI & exports:** `stranger-test auth <scope.json> [--bundle <file-or-dir>]... [--server <file-or-dir>]... [--out <file>]` + `src/index.ts` exports + `npm run test:phase10`.
+- [x] **Tests (`test/auth-e2e.test.ts`, `test/auth-no-direct-network.test.ts`):** Verified against real local HTTP server through Phase 1 guard & Phase 2 ledger, zero cookie-value leakage, static checks, CLI flags, and AST network tripwire (**14/14 passing**).
+- [ ] **Reset-flow POST/Host-header poisoning probe:** Not sent yet because guard forbids custom `Host` headers and non-canary `POST` (listed in `notTested`).
 
 ### Phase 11 — Report (`B`/`R`/`P` aggregation)
 *Goal: Turn verified evidence from Phases 3–10 into an accurate, client-ready, redacted deliverable.*
