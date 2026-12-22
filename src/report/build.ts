@@ -1,0 +1,374 @@
+import type { AnonReport } from "../anon/types.js";
+import type { AuthReport } from "../auth/types.js";
+import { RedactionError } from "../errors.js";
+import type { InternalsReport } from "../internals/types.js";
+import type { IsolationReport } from "../isolation/types.js";
+import type { MassAssignmentReport } from "../mass-assignment/types.js";
+import type { Inventory } from "../recon/inventory.js";
+import type { Redactor } from "../redact.js";
+import type { Scope } from "../scope.js";
+import type { SecretsReport } from "../secrets/types.js";
+import type { StorageReport } from "../storage/types.js";
+import { VERSION } from "../version.js";
+import { cweForPhaseCode, scoreSeverity, severityRank } from "./scoring.js";
+import type { AuditReport, EvidenceGrade, ReportFinding, ReportSeverity, ScopeAppendix } from "./types.js";
+
+export interface ReportOptions {
+  scope: Scope;
+  redactor: Redactor;
+  ledgerHead?: { seq: number; sha256: string };
+  inventory?: Inventory;
+  anon?: AnonReport;
+  isolation?: IsolationReport;
+  massAssignment?: MassAssignmentReport;
+  internals?: InternalsReport;
+  storage?: StorageReport;
+  secrets?: SecretsReport;
+  auth?: AuthReport;
+  now?: () => number;
+}
+
+function sanitizeAuditReport(report: AuditReport, redactor: Redactor): AuditReport {
+  const KEY_HEADER_LINE = /^\s*-H "(?:apikey: |Authorization: Bearer )\$[A-Z_][A-Z0-9_]{0,63}"(?: \\)?$/;
+  const walk = (v: unknown, depth: number, key?: string): unknown => {
+    if (depth > 20) throw new RedactionError("audit report nests too deeply");
+    if (typeof v === "string" && key === "sha256" && /^[0-9a-f]{64}$/.test(v)) return v;
+    if (typeof v === "string" && key === "reproductionCurl") {
+      return v.split("\n").map((line) => (KEY_HEADER_LINE.test(line) ? line : redactor.text(line))).join("\n");
+    }
+    if (typeof v === "string") return redactor.text(v);
+    if (Array.isArray(v)) return v.map((x) => walk(x, depth + 1));
+    if (typeof v === "object" && v !== null) {
+      return Object.fromEntries(Object.entries(v as Record<string, unknown>).map(([k, x]) => [k, walk(x, depth + 1, k)]));
+    }
+    return v;
+  };
+  const clean = walk(report, 0) as AuditReport;
+  const text = JSON.stringify(clean);
+  if (JSON.stringify(walk(clean, 0)) !== text) throw new RedactionError("audit report is not stable under redaction; nothing was written");
+  return clean;
+}
+
+export function buildAuditReport(opts: ReportOptions): AuditReport {
+  const now = opts.now ?? Date.now;
+  const findings: ReportFinding[] = [];
+  const notTested: string[] = [];
+  let seq = 0;
+
+  const push = (f: Omit<ReportFinding, "id">): void => {
+    findings.push({ id: `F-${String(++seq).padStart(3, "0")}`, ...f });
+  };
+
+  // Phase 3: recon exposures & secret-class keys
+  if (opts.inventory !== undefined) {
+    for (const k of opts.inventory.secretClassKeys) {
+      const scored = scoreSeverity({ dataSensitivity: "high", exposure: "public", authRequired: "none", grade: "PROVEN", isLiveSecret: true });
+      push({
+        phase: "recon",
+        title: `Secret-class key exposed in public client code (${k.kind})`,
+        object: k.where,
+        grade: "PROVEN",
+        severity: scored.severity,
+        ...(scored.hardCapApplied !== undefined ? { hardCapApplied: scored.hardCapApplied } : {}),
+        cwe: "CWE-798",
+        authRequired: "none",
+        exposure: "public",
+        dataSensitivity: "high",
+        impact: "Anyone loading the public app receives a privileged credential that bypasses access controls.",
+        correlationIds: [],
+        remediation: "Rotate the key immediately and remove it from frontend bundles.",
+      });
+    }
+    for (const e of opts.inventory.exposure) {
+      if (e.status !== "exposed" && e.status !== "likely") continue;
+      const grade: EvidenceGrade = e.verified === "content" ? "PROVEN" : "LEAD";
+      const scored = scoreSeverity({ dataSensitivity: e.kind === "env_file" || e.kind === "git_repo" ? "high" : "medium", exposure: "public", authRequired: "none", grade });
+      push({
+        phase: "recon",
+        title: `Exposed file: ${e.path} (${e.kind})`,
+        object: `${opts.inventory.target.host}${e.path}`,
+        grade,
+        severity: scored.severity,
+        cwe: "CWE-538",
+        authRequired: "none",
+        exposure: "public",
+        dataSensitivity: e.kind === "env_file" || e.kind === "git_repo" ? "high" : "medium",
+        impact: e.detail ?? e.reason,
+        correlationIds: [],
+        remediation: "Block public access to this path and rotate any credentials it may contain.",
+      });
+    }
+    notTested.push(...opts.inventory.notTested);
+  }
+
+  // Phase 4: anonymous access
+  if (opts.anon !== undefined) {
+    for (const p of opts.anon.projects) {
+      for (const r of p.results) {
+        if (r.verdict !== "READABLE") continue;
+        const sens = r.sensitivity?.level ?? "low";
+        const mappedSens: ReportFinding["dataSensitivity"] = sens === "none" ? "low" : sens;
+        const scored = scoreSeverity({ dataSensitivity: mappedSens, exposure: "public", authRequired: "none", grade: "PROVEN" });
+        push({
+          phase: "anon",
+          title: `Unauthenticated stranger can read ${r.kind} "${r.name}"`,
+          object: `${p.ref}.${r.schema ?? "public"}.${r.name}`,
+          grade: "PROVEN",
+          severity: scored.severity,
+          cwe: cweForPhaseCode("anon", r.outcome),
+          authRequired: "none",
+          exposure: "public",
+          dataSensitivity: mappedSens,
+          impact: r.sensitivity && r.sensitivity.categories.length > 0
+            ? `Exposed categories: ${r.sensitivity.categories.join(", ")}.`
+            : "Data returned with no login session.",
+          ...(r.count !== undefined ? { rowCountEstimate: r.count.value } : {}),
+          ...(r.reproduction?.curl !== undefined ? { reproductionCurl: r.reproduction.curl } : {}),
+          correlationIds: r.correlationIds,
+          remediation: "Enable Row Level Security and restrict SELECT policies to authorized roles.",
+        });
+      }
+    }
+    notTested.push(...opts.anon.notTested);
+  }
+
+  // Phase 5: two-account isolation
+  if (opts.isolation !== undefined) {
+    for (const r of opts.isolation.results) {
+      if (r.verdict !== "LEAKED") continue;
+      const isCross = r.kind === "horizontal_idor" || r.kind === "tenant_boundary";
+      const scored = scoreSeverity({
+        dataSensitivity: "high",
+        exposure: r.kind === "tenant_boundary" ? "cross_tenant" : "cross_account",
+        authRequired: r.attackerRole === "anon" ? "none" : "user",
+        grade: "PROVEN",
+        isProvenCrossTenant: isCross,
+      });
+      push({
+        phase: "isolation",
+        title: `${r.kind.replace(/_/g, " ")}: ${r.attackerRole} accessed ${r.name}`,
+        object: r.target,
+        grade: "PROVEN",
+        severity: scored.severity,
+        ...(scored.hardCapApplied !== undefined ? { hardCapApplied: scored.hardCapApplied } : {}),
+        cwe: cweForPhaseCode("isolation", r.kind),
+        authRequired: r.attackerRole === "anon" ? "none" : "user",
+        exposure: r.kind === "tenant_boundary" ? "cross_tenant" : "cross_account",
+        dataSensitivity: "high",
+        impact: r.matchedOwnerRecord ? "Confirmed return of another user's/tenant's canary record." : "Unauthorized role received data.",
+        ...(r.reproduction?.curl !== undefined ? { reproductionCurl: r.reproduction.curl } : {}),
+        correlationIds: r.correlationIds,
+        remediation: "Enforce strict ownership/tenant checks in RLS policies and server handlers.",
+      });
+    }
+    notTested.push(...opts.isolation.notTested);
+  }
+
+  // Phase 6: mass assignment
+  if (opts.massAssignment !== undefined) {
+    for (const r of opts.massAssignment.results) {
+      if (r.verdict !== "VULNERABLE") continue;
+      const persisted = r.fields.filter((f) => f.verdict === "PERSISTED").map((f) => f.field);
+      const scored = scoreSeverity({ dataSensitivity: "high", exposure: "cross_account", authRequired: "user", grade: "PROVEN", floor: "high" });
+      push({
+        phase: "mass_assignment",
+        title: `Mass assignment on ${r.name}: ${persisted.join(", ")} persisted`,
+        object: r.target,
+        grade: "PROVEN",
+        severity: scored.severity,
+        cwe: cweForPhaseCode("mass_assignment", "mass_assignment"),
+        authRequired: r.actorRole === "anon" ? "none" : "user",
+        exposure: "cross_account",
+        dataSensitivity: "high",
+        impact: `Client payload modified restricted fields (${persisted.join(", ")}) on the stored record.`,
+        correlationIds: r.correlationIds,
+        remediation: "Restrict writable columns via allowlisted DTOs, column-level GRANTs, or DB triggers.",
+      });
+    }
+    notTested.push(...opts.massAssignment.notTested);
+  }
+
+  // Phase 7: Supabase internals
+  if (opts.internals !== undefined) {
+    for (const f of opts.internals.findings) {
+      push({
+        phase: "internals",
+        title: f.title,
+        object: f.object,
+        grade: "TRACED",
+        severity: f.severity,
+        cwe: cweForPhaseCode("internals", f.code),
+        authRequired: "unknown",
+        exposure: "internal",
+        dataSensitivity: f.severity === "critical" || f.severity === "high" ? "high" : "medium",
+        impact: f.detail,
+        correlationIds: [],
+        ...(f.remediation !== undefined ? { remediation: f.remediation } : {}),
+      });
+    }
+    notTested.push(...opts.internals.notTested);
+  }
+
+  // Phase 8: storage & realtime
+  if (opts.storage !== undefined) {
+    for (const p of opts.storage.objectProbes) {
+      if (p.verdict !== "EXPOSED") continue;
+      const scored = scoreSeverity({ dataSensitivity: "medium", exposure: "public", authRequired: "none", grade: "PROVEN" });
+      push({
+        phase: "storage",
+        title: `Unauthenticated fetch succeeded for ${p.bucket}/${p.path}`,
+        object: `${p.bucket}/${p.path}`,
+        grade: "PROVEN",
+        severity: scored.severity,
+        cwe: cweForPhaseCode("storage", p.mode),
+        authRequired: "none",
+        exposure: "public",
+        dataSensitivity: "medium",
+        impact: `Object served without a session (HTTP ${p.httpStatus ?? "?"}).`,
+        correlationIds: p.correlationId !== undefined ? [p.correlationId] : [],
+        remediation: "Make the bucket private and enforce folder-ownership RLS on storage.objects.",
+      });
+    }
+    for (const f of opts.storage.policyFindings) {
+      push({
+        phase: "storage",
+        title: f.title,
+        object: f.bucket,
+        grade: "TRACED",
+        severity: f.severity,
+        cwe: cweForPhaseCode("storage", f.code),
+        authRequired: "unknown",
+        exposure: "internal",
+        dataSensitivity: "medium",
+        impact: f.detail,
+        correlationIds: [],
+        ...(f.remediation !== undefined ? { remediation: f.remediation } : {}),
+      });
+    }
+    notTested.push(...opts.storage.notTested);
+  }
+
+  // Phase 9: secret exposure
+  if (opts.secrets !== undefined) {
+    for (const e of opts.secrets.exposures) {
+      const scored = scoreSeverity({
+        dataSensitivity: "high",
+        exposure: "repo",
+        authRequired: "none",
+        grade: "TRACED",
+        isLiveSecret: e.stillPresent && e.severity === "critical",
+      });
+      push({
+        phase: "secrets",
+        title: `Exposed ${e.provider} secret (${e.kind}, fp:${e.fingerprint})`,
+        object: e.locations[0] ?? e.provider,
+        grade: "TRACED",
+        severity: scored.severity,
+        ...(scored.hardCapApplied !== undefined ? { hardCapApplied: scored.hardCapApplied } : {}),
+        cwe: cweForPhaseCode("secrets", e.kind),
+        authRequired: "none",
+        exposure: "repo",
+        dataSensitivity: "high",
+        impact: `Rotation urgency: ${e.rotationUrgency}. Still present: ${e.stillPresent}.`,
+        correlationIds: [],
+        remediation: "Rotate the credential immediately and purge it from active configs and history.",
+      });
+    }
+    notTested.push(...opts.secrets.notTested);
+  }
+
+  // Phase 10: auth & session
+  if (opts.auth !== undefined) {
+    for (const f of opts.auth.findings) {
+      const isLive = f.category === "cookie_flags" || f.category === "cache_headers" || f.category === "rate_limit";
+      push({
+        phase: "auth",
+        title: f.title,
+        object: f.object,
+        grade: isLive ? "PROVEN" : "TRACED",
+        severity: f.severity,
+        cwe: cweForPhaseCode("auth", f.code),
+        authRequired: "none",
+        exposure: "public",
+        dataSensitivity: f.severity === "critical" || f.severity === "high" ? "high" : "medium",
+        impact: f.detail,
+        correlationIds: [],
+        ...(f.remediation !== undefined ? { remediation: f.remediation } : {}),
+      });
+    }
+    notTested.push(...opts.auth.notTested);
+  }
+
+  // Sort by severity desc, then grade
+  const gradeRank: Record<EvidenceGrade, number> = { PROVEN: 0, TRACED: 1, LEAD: 2, UNVERIFIED: 3 };
+  findings.sort((a, b) => severityRank(b.severity) - severityRank(a.severity) || gradeRank[a.grade] - gradeRank[b.grade]);
+
+  const bySeverity: Record<ReportSeverity, number> = { critical: 0, high: 0, medium: 0, low: 0, info: 0 };
+  const byGrade: Record<EvidenceGrade, number> = { PROVEN: 0, TRACED: 0, LEAD: 0, UNVERIFIED: 0 };
+  for (const f of findings) {
+    bySeverity[f.severity]++;
+    byGrade[f.grade]++;
+  }
+
+  const strangerCanRead = findings.filter((f) => f.phase === "anon").length;
+  const crossAccountLeaks = findings.filter((f) => f.phase === "isolation").length;
+  const massAssignmentVulns = findings.filter((f) => f.phase === "mass_assignment").length;
+  const exposedSecrets = findings.filter((f) => f.phase === "secrets" || (f.phase === "recon" && f.cwe === "CWE-798")).length;
+
+  const headline = bySeverity.critical > 0
+    ? `CRITICAL exposure confirmed: ${bySeverity.critical} critical and ${bySeverity.high} high finding(s).`
+    : bySeverity.high > 0
+      ? `HIGH exposure found: ${bySeverity.high} high finding(s) require remediation.`
+      : findings.length > 0
+        ? `${findings.length} finding(s) identified; no critical/high exposure confirmed in tested scope.`
+        : "No exposures confirmed in the tested scope (review Not Tested section).";
+
+  const ledgerHead =
+    opts.ledgerHead ??
+    opts.anon?.ledgerHead ??
+    opts.isolation?.ledgerHead ??
+    opts.massAssignment?.ledgerHead ??
+    opts.storage?.ledgerHead ??
+    opts.auth?.ledgerHead;
+
+  const appendix: ScopeAppendix = {
+    ownerRef: opts.scope.authorization.owner_email,
+    permissionRef: opts.scope.authorization.permission_ref,
+    grantedOn: opts.scope.authorization.granted_on,
+    windowStart: opts.scope.window.start,
+    windowEnd: opts.scope.window.end,
+    environment: opts.scope.environment,
+    allowedActions: [...opts.scope.allowed_actions],
+    maxRequests: opts.scope.limits.max_requests,
+    maxRps: opts.scope.limits.max_requests_per_second,
+    ...(ledgerHead !== undefined ? { ledgerHead } : {}),
+  };
+
+  const report: AuditReport = {
+    schema: 1,
+    tool: `stranger-test ${VERSION}`,
+    generatedAt: new Date(now()).toISOString(),
+    executiveSummary: {
+      headline,
+      strangerCanRead,
+      crossAccountLeaks,
+      massAssignmentVulns,
+      exposedSecrets,
+      businessImpact:
+        strangerCanRead + crossAccountLeaks + exposedSecrets > 0
+          ? "Unauthorized users or anonymous visitors can access sensitive data or privileged credentials, creating breach, privacy, and compliance risk."
+          : "Limited exposure observed within the tested scope; address remaining configuration gaps and review out-of-scope items.",
+      topFindings: findings.slice(0, 5).map((f) => ({ id: f.id, severity: f.severity, grade: f.grade, title: f.title, object: f.object })),
+    },
+    counts: {
+      total: findings.length,
+      bySeverity,
+      byGrade,
+    },
+    findings,
+    notTested: [...new Set(notTested)],
+    appendix,
+  };
+
+  return sanitizeAuditReport(report, opts.redactor);
+}

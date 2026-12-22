@@ -128,3 +128,8 @@ export type {
   CookieCheckResult,
   RateLimitCheckResult,
 } from "./auth/types.js";
+export { buildAuditReport } from "./report/build.js";
+export type { ReportOptions } from "./report/build.js";
+export { renderHtml, renderMarkdown } from "./report/render.js";
+export { cweForPhaseCode, scoreSeverity, severityRank } from "./report/scoring.js";
+export type { AuditReport, EvidenceGrade, ReportFinding, ReportSeverity, ScopeAppendix } from "./report/types.js";

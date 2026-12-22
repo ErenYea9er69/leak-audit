@@ -160,14 +160,15 @@ Legend from spec: `B` = URL only · `R` = repo/DB access · `P` = test accounts/
 - [x] **Tests (`test/auth-e2e.test.ts`, `test/auth-no-direct-network.test.ts`):** Verified against real local HTTP server through Phase 1 guard & Phase 2 ledger, zero cookie-value leakage, static checks, CLI flags, and AST network tripwire (**14/14 passing**).
 - [ ] **Reset-flow POST/Host-header poisoning probe:** Not sent yet because guard forbids custom `Host` headers and non-canary `POST` (listed in `notTested`).
 
-### Phase 11 — Report (`B`/`R`/`P` aggregation)
+### Phase 11 — Report (`B`/`R`/`P` aggregation) — **IMPLEMENTED (verified JSON/Markdown/HTML export)**
 *Goal: Turn verified evidence from Phases 3–10 into an accurate, client-ready, redacted deliverable.*
-- [ ] **Evidence grader:** Assign `PROVEN` / `TRACED` / `LEAD` / `UNVERIFIED` per finding strictly from evidence type (e.g., live HTTP reproduction + ledger line vs static code trace vs heuristic).
-- [ ] **Severity engine:** Matrix of `data sensitivity × exposure × auth required`; hard caps (live secret or proven cross-tenant read = `critical`); CWE mapping (and optional CVSS v4 vector notes).
-- [ ] **Executive one-pager:** Plain-language summary showing the reproduction, what a stranger can read/change, count estimate, and business impact.
-- [ ] **Not-tested section:** Automatically aggregate `notTested` and `INCONCLUSIVE` entries across Phases 3–10 so blind spots are explicit and honest.
-- [ ] **Scope appendix + export:** Attach redacted authorization record, engagement window, budget usage, **ledger `head()` (`seq` + `sha256`)**, and export Markdown → HTML/PDF, all verified clean by the Phase 2 redactor.
-- [ ] **Real-data tests:** Generate report from real Phases 3–10 run outputs; verify redaction fixed-point, zero raw key/PII leakage, valid HTML/PDF rendering, and accurate ledger head anchoring.
+- [x] **Evidence grader (`src/report/build.ts`):** Assigns `PROVEN` / `TRACED` / `LEAD` / `UNVERIFIED` per finding strictly from evidence type.
+- [x] **Severity engine (`src/report/scoring.ts`):** `data sensitivity × exposure × auth required` with hard caps (live/still-present secret or proven cross-tenant/cross-account read = `critical`) and CWE mapping.
+- [x] **Executive one-pager (`src/report/build.ts`, `src/report/render.ts`):** Plain-language headline, counts, top findings, business impact, and copy-paste reproductions.
+- [x] **Not-tested section:** Automatically aggregates `notTested` across Phases 3–10.
+- [x] **Scope appendix + export (`src/report/render.ts`, `src/report/command.ts`):** Attaches authorization ref, window, environment, limits, **ledger `head()` (`seq` + `sha256`)**, and exports redacted JSON, Markdown, or self-contained print-ready HTML (PDF via browser print).
+- [x] **CLI & exports:** `stranger-test report <scope.json> [--inventory <f>] [--anon <f>] [--isolation <f>] [--mass-assignment <f>] [--internals <f>] [--storage <f>] [--secrets <f>] [--auth <f>] [--format json|md|html] [--out <file>]` + `src/index.ts` exports + `npm run test:phase11`.
+- [x] **Tests (`test/report-e2e.test.ts`, `test/report-no-direct-network.test.ts`):** Verified hard caps, real Qualia SQL + secret + anon + isolation aggregation, redaction, ledger head anchoring, Markdown/HTML export, CLI flags, and AST network tripwire (**14/14 passing**).
 
 ### Phase 12 — Fix, Retest & CI
 *Goal: Close findings with verifiable fixes and prevent regressions.*

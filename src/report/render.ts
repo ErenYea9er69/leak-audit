@@ -1,0 +1,135 @@
+import type { AuditReport } from "./types.js";
+
+// Renders the redacted AuditReport as Markdown or self-contained print-ready HTML (no external assets).
+
+function escHtml(s: string): string {
+  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
+export function renderMarkdown(r: AuditReport): string {
+  const lines: string[] = [];
+  lines.push(`# Stranger Test — Security Audit Report`);
+  lines.push(``);
+  lines.push(`Generated: ${r.generatedAt} · Tool: ${r.tool}`);
+  lines.push(``);
+  lines.push(`## Executive Summary`);
+  lines.push(``);
+  lines.push(`**${r.executiveSummary.headline}**`);
+  lines.push(``);
+  lines.push(`- Stranger-readable resources: **${r.executiveSummary.strangerCanRead}**`);
+  lines.push(`- Cross-account / tenant leaks: **${r.executiveSummary.crossAccountLeaks}**`);
+  lines.push(`- Mass-assignment vulnerabilities: **${r.executiveSummary.massAssignmentVulns}**`);
+  lines.push(`- Exposed secrets: **${r.executiveSummary.exposedSecrets}**`);
+  lines.push(``);
+  lines.push(`**Business impact:** ${r.executiveSummary.businessImpact}`);
+  lines.push(``);
+  lines.push(`## Findings (${r.counts.total})`);
+  lines.push(``);
+  if (r.findings.length === 0) {
+    lines.push(`No findings recorded in the tested scope.`);
+  } else {
+    lines.push(`| ID | Severity | Grade | CWE | Phase | Object | Title |`);
+    lines.push(`|---|---|---|---|---|---|---|`);
+    for (const f of r.findings) {
+      lines.push(`| ${f.id} | **${f.severity.toUpperCase()}** | ${f.grade} | ${f.cwe} | ${f.phase} | \`${f.object}\` | ${f.title} |`);
+    }
+    lines.push(``);
+    for (const f of r.findings) {
+      lines.push(`### ${f.id} — ${f.title}`);
+      lines.push(`- **Severity:** ${f.severity.toUpperCase()}${f.hardCapApplied ? ` (hard cap: ${f.hardCapApplied})` : ""}`);
+      lines.push(`- **Grade:** ${f.grade} · **CWE:** ${f.cwe} · **Auth required:** ${f.authRequired}`);
+      lines.push(`- **Object:** \`${f.object}\`${f.rowCountEstimate !== undefined ? ` (~${f.rowCountEstimate} rows)` : ""}`);
+      lines.push(`- **Impact:** ${f.impact}`);
+      if (f.remediation) lines.push(`- **Remediation:** ${f.remediation}`);
+      if (f.reproductionCurl) {
+        lines.push(`- **Reproduction:**`);
+        lines.push("```sh");
+        lines.push(f.reproductionCurl);
+        lines.push("```");
+      }
+      lines.push(``);
+    }
+  }
+  lines.push(`## Not Tested`);
+  lines.push(``);
+  if (r.notTested.length === 0) lines.push(`Everything in scope was tested.`);
+  else for (const n of r.notTested) lines.push(`- ${n}`);
+  lines.push(``);
+  lines.push(`## Scope Appendix`);
+  lines.push(``);
+  lines.push(`- **Authorization Ref:** ${r.appendix.permissionRef} (granted ${r.appendix.grantedOn})`);
+  lines.push(`- **Window:** ${r.appendix.windowStart} to ${r.appendix.windowEnd}`);
+  lines.push(`- **Environment:** ${r.appendix.environment}`);
+  lines.push(`- **Allowed Actions:** ${r.appendix.allowedActions.join(", ")}`);
+  lines.push(`- **Limits:** ${r.appendix.maxRequests} requests, ${r.appendix.maxRps}/s`);
+  if (r.appendix.ledgerHead) {
+    lines.push(`- **Evidence Ledger Head:** seq \`${r.appendix.ledgerHead.seq}\` · sha256 \`${r.appendix.ledgerHead.sha256}\``);
+  }
+  return `${lines.join("\n")}\n`;
+}
+
+export function renderHtml(r: AuditReport): string {
+  const rows = r.findings
+    .map(
+      (f) => `<tr>
+<td>${escHtml(f.id)}</td>
+<td><strong>${escHtml(f.severity.toUpperCase())}</strong></td>
+<td>${escHtml(f.grade)}</td>
+<td>${escHtml(f.cwe)}</td>
+<td><code>${escHtml(f.object)}</code></td>
+<td>${escHtml(f.title)}</td>
+</tr>`,
+    )
+    .join("\n");
+  const notTested = r.notTested.map((n) => `<li>${escHtml(n)}</li>`).join("\n");
+  const ledger = r.appendix.ledgerHead
+    ? `<li><strong>Evidence Ledger Head:</strong> seq ${r.appendix.ledgerHead.seq} &middot; <code>${escHtml(r.appendix.ledgerHead.sha256)}</code></li>`
+    : "";
+  return `<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Stranger Test Audit Report</title>
+<style>
+body { font-family: system-ui, -apple-system, sans-serif; color: #111; max-width: 960px; margin: 2rem auto; padding: 0 1.5rem; line-height: 1.5; }
+h1, h2 { border-bottom: 1px solid #ddd; padding-bottom: .3rem; }
+table { width: 100%; border-collapse: collapse; margin: 1rem 0; font-size: .92rem; }
+th, td { border: 1px solid #ddd; padding: .45rem .6rem; text-align: left; vertical-align: top; }
+th { background: #f5f5f5; }
+code { background: #f4f4f4; padding: .1rem .3rem; border-radius: 3px; font-size: .88em; }
+.summary { background: #fafafa; border: 1px solid #e5e5e5; padding: 1rem 1.2rem; border-radius: 6px; }
+</style>
+</head>
+<body>
+<h1>Stranger Test — Security Audit Report</h1>
+<p>Generated: ${escHtml(r.generatedAt)} &middot; Tool: ${escHtml(r.tool)}</p>
+<div class="summary">
+<h2>Executive Summary</h2>
+<p><strong>${escHtml(r.executiveSummary.headline)}</strong></p>
+<ul>
+<li>Stranger-readable resources: <strong>${r.executiveSummary.strangerCanRead}</strong></li>
+<li>Cross-account / tenant leaks: <strong>${r.executiveSummary.crossAccountLeaks}</strong></li>
+<li>Mass-assignment vulnerabilities: <strong>${r.executiveSummary.massAssignmentVulns}</strong></li>
+<li>Exposed secrets: <strong>${r.executiveSummary.exposedSecrets}</strong></li>
+</ul>
+<p><strong>Business impact:</strong> ${escHtml(r.executiveSummary.businessImpact)}</p>
+</div>
+<h2>Findings (${r.counts.total})</h2>
+<table>
+<thead><tr><th>ID</th><th>Severity</th><th>Grade</th><th>CWE</th><th>Object</th><th>Title</th></tr></thead>
+<tbody>${rows}</tbody>
+</table>
+<h2>Not Tested</h2>
+<ul>${notTested}</ul>
+<h2>Scope Appendix</h2>
+<ul>
+<li><strong>Authorization Ref:</strong> ${escHtml(r.appendix.permissionRef)} (granted ${escHtml(r.appendix.grantedOn)})</li>
+<li><strong>Window:</strong> ${escHtml(r.appendix.windowStart)} to ${escHtml(r.appendix.windowEnd)}</li>
+<li><strong>Environment:</strong> ${escHtml(r.appendix.environment)}</li>
+<li><strong>Limits:</strong> ${r.appendix.maxRequests} requests, ${r.appendix.maxRps}/s</li>
+${ledger}
+</ul>
+</body>
+</html>
+`;
+}
