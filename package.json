@@ -32,6 +32,7 @@
     "test:phase6": "npm run build && node --test dist/test/mass-assignment-*.test.js",
     "test:phase7": "npm run build && node --test dist/test/internals-*.test.js",
     "test:phase8": "npm run build && node --test dist/test/storage-*.test.js",
+    "test:phase9": "npm run build && node --test dist/test/secrets-*.test.js",
     "test:review": "npm run build && node --test dist/test/review-fixes.test.js"
   },
   "dependencies": {

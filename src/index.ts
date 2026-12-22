@@ -103,3 +103,16 @@ export type {
   StorageSeverity,
   StorageVerdict,
 } from "./storage/types.js";
+export { runSecrets, summarizeSecrets } from "./secrets/run.js";
+export type { SecretsOptions } from "./secrets/run.js";
+export { scanTextForSecrets } from "./secrets/scan.js";
+export type {
+  ExposureWindow,
+  GitHistoryEntry,
+  RotationUrgency,
+  SecretClassification,
+  SecretPatternHit,
+  SecretSeverity,
+  SecretsReport,
+  TextInputFile,
+} from "./secrets/types.js";

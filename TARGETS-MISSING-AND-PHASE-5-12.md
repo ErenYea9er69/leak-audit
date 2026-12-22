@@ -141,13 +141,14 @@ Legend from spec: `B` = URL only · `R` = repo/DB access · `P` = test accounts/
 - [ ] **Bucket listing probe (`POST /storage/v1/object/list/<bucket>`):** Not sent directly yet because Phase 1 guard refuses `POST` outside `canary_write` tables (listed in `notTested`).
 - [ ] **Live Realtime WebSocket subscription test:** Requires an injected `realtimeAdapter` and live Supabase Realtime server (listed in `notTested`).
 
-### Phase 9 — Secret Exposure (`B`, `R`)
+### Phase 9 — Secret Exposure (`B`, `R`) — **IMPLEMENTED (offline bundle/repo/history scanner verified)**
 *Goal: Find real leaked credentials in shipped bundles, repos, and git history without false positives.*
-- [ ] **Bundle secret scan (`B`):** Extend Phase 3 scanning beyond Supabase to `service_role`/`sb_secret_`, AI provider keys (OpenAI, Anthropic, etc.), Stripe secret (`sk_live_`/`sk_test_`/`rk_`), AWS, GitHub, Slack, and DB URLs (`postgres://`, `mongodb://`, etc.).
-- [ ] **Repo + history scan (`R`):** Integrate or implement gitleaks/trufflehog pattern scanning across working tree and full git commit history (strictly redacted; never write raw secrets to disk/ledger/report).
-- [ ] **Key classifier (`B/R`):** Separate expected public/publishable keys (`anon`, `sb_publishable_`, `pk_live_`, Firebase web config, GA4) from critical secrets to eliminate false positives.
-- [ ] **Exposure window (`R`):** Compute first commit, removal commit (if removed), whether still present on default branch, and rotation urgency (plus optional safe, scoped "still-live?" check where authorized and within platform rules).
-- [ ] **Real-data tests:** Real git repo fixtures containing non-production/revoked test secret patterns and real public/publishable keys, verifying zero false positives on publishable keys and zero raw secret leakage in outputs.
+- [x] **Bundle secret scan (`src/secrets/scan.ts`):** Scans public JS for `service_role`/`sb_secret_`, AI provider keys (OpenAI `sk-`/`sk-proj-`, Anthropic `sk-ant-`), Stripe secret (`sk_live_`/`sk_test_`/`rk_`), AWS (`AKIA`/`ASIA`), GitHub, Slack, and DB URLs (`postgres://`, `mongodb+srv://`, `mysql://`, `redis://`).
+- [x] **Repo + history scan (`src/secrets/run.ts`):** Scans working tree files and exported git history patch entries (`{ commit, date, patch }`) without importing `child_process` inside `src/`. Raw secrets are fingerprinted (12-char SHA-256) and never written to disk/report.
+- [x] **Key classifier (`src/secrets/scan.ts`):** Separates expected public/publishable keys (`anon` JWT, `sb_publishable_`, `pk_live_`/`pk_test_`, `phc_`, GA4, GTM) from critical secrets to prevent false positives.
+- [x] **Exposure window (`src/secrets/run.ts`):** Computes `firstSeenCommit`/`firstSeenDate`, `removedInCommit`/`removedDate`, `stillPresent`, and `rotationUrgency` (`immediate` / `high` / `medium` / `none`).
+- [x] **CLI & exports:** `stranger-test secrets <scope.json> [--bundle <file-or-dir>]... [--repo <file-or-dir>]... [--history <json-file>] [--out <file>]` + `src/index.ts` exports + `npm run test:phase9`.
+- [x] **Tests (`test/secrets-e2e.test.ts`, `test/secrets-no-direct-network.test.ts`):** Verified against the real Vite bundle (`index-CWDGZ6G-.js`), dynamically constructed non-real secret fixtures, real HS256 JWTs, git history windows, zero raw secret leakage, and AST network tripwire (**13/13 passing**).
 
 ### Phase 10 — Auth & Session (`B`, `R`)
 *Goal: Catch broken session handling, JWT flaws, auth bypasses, and missing abuse controls.*
