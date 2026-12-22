@@ -88,3 +88,18 @@ export type {
   SqlFileInput,
   ViewEntry,
 } from "./internals/types.js";
+export { runStorage, summarizeStorage } from "./storage/run.js";
+export type { StorageOptions, StorageProbeTarget } from "./storage/run.js";
+export { reviewStoragePolicies } from "./storage/policy.js";
+export { analyzeSignedUrl, MAX_RECOMMENDED_TTL_SECONDS } from "./storage/signed-url.js";
+export type {
+  RealtimeAdapter,
+  RealtimeProbeEvent,
+  SignedUrlFinding,
+  StorageBucketPolicy,
+  StorageObjectProbeResult,
+  StoragePolicyFinding,
+  StorageReport,
+  StorageSeverity,
+  StorageVerdict,
+} from "./storage/types.js";

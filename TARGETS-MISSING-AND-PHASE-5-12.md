@@ -131,13 +131,15 @@ Legend from spec: `B` = URL only · `R` = repo/DB access · `P` = test accounts/
 - [x] **Real-data tests (`test/internals-e2e.test.ts`, `test/internals-no-direct-network.test.ts`):** Verified against the real Qualia Supabase migration (`test/real/qualia/supabase/migrations/`), SQL DDL patterns, advisor JSON lints, server code paths, Phase 4 cross-referencing, and AST network tripwire (**18/18 passing**).
 - [ ] **Live PostgreSQL system catalog (`pg_class`, `pg_policies`, `pg_proc`) inspection:** Pending PostgreSQL 16+ / direct DB access.
 
-### Phase 8 — Storage & Realtime (`B`, `B/P`, `R`)
+### Phase 8 — Storage & Realtime (`B`, `B/P`, `R`) — **IMPLEMENTED (offline policy + signed-URL + GET object probes verified; live POST list & WS pending)**
 *Goal: Verify storage objects and realtime channels cannot leak foreign or private data.*
-- [ ] **Bucket listing probe (`B`):** List objects in discovered/declared buckets as `anon` (requires guard read-only POST support for `/storage/v1/object/list/<bucket>`).
-- [ ] **Private object fetch (`B/P`):** Attempt to fetch a private file without a session; verify signed-URL TTL bounds and check object path guessability / enumeration patterns.
-- [ ] **Storage policy review (`R`):** Review `storage.objects` / bucket policies vs table policies, public bucket flags, and folder-ownership rules (`(storage.foldername(name))[1] = auth.uid()::text`).
-- [ ] **Realtime leak probe (`B/P`):** Subscribe to discovered Realtime channels (`postgres_changes`, broadcast, presence) as `anon` and as `user_b`; check whether foreign row payloads or private events stream (note: requires WebSocket transport routed through scope/guard/ledger or an explicit pinned WS wrapper).
-- [ ] **Real-data tests:** Verify against real local/live Storage & Realtime policies (both open and locked configurations).
+- [x] **Private object fetch & signed-URL checks (`src/storage/run.ts`, `src/storage/signed-url.ts`):** Requests private/public object URLs through guard & ledger without a session; decodes signed-URL JWT TTL (`exp - iat` vs 3600s threshold) and checks path guessability without ever leaking raw tokens.
+- [x] **Storage policy review (`src/storage/policy.ts`):** Reviews `storage.buckets` (`public = true`) and `storage.objects` SQL policies for missing `bucket_id`, `TO public`, missing `WITH CHECK`, broad `SELECT` without `auth.uid()`, and missing `(storage.foldername(name))[1] = auth.uid()::text`.
+- [x] **Realtime probe interface (`src/storage/types.ts`, `src/storage/run.ts`):** Defines `RealtimeAdapter` for caller-supplied channel subscription probes (`anon` and `user_b`) without importing `WebSocket` inside `src/`.
+- [x] **CLI & exports:** `stranger-test storage <scope.json> [--sql <file-or-dir>]... [--signed-url <url>]... [--out <file>]` + `src/index.ts` exports + `npm run test:phase8`.
+- [x] **Real-data tests (`test/storage-e2e.test.ts`, `test/storage-no-direct-network.test.ts`):** Verified against the real Qualia Supabase migration, real HS256 JWT signed URLs, real local HTTP server, Phase 1 guard, Phase 2 ledger, and AST network tripwire (**15/15 passing**).
+- [ ] **Bucket listing probe (`POST /storage/v1/object/list/<bucket>`):** Not sent directly yet because Phase 1 guard refuses `POST` outside `canary_write` tables (listed in `notTested`).
+- [ ] **Live Realtime WebSocket subscription test:** Requires an injected `realtimeAdapter` and live Supabase Realtime server (listed in `notTested`).
 
 ### Phase 9 — Secret Exposure (`B`, `R`)
 *Goal: Find real leaked credentials in shipped bundles, repos, and git history without false positives.*

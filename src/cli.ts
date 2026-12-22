@@ -11,6 +11,7 @@ import { createRedactor } from "./redact.js";
 import { anonCommand, ANON_DESCRIPTION, ANON_USAGE } from "./anon/command.js";
 import { isolateCommand, ISOLATE_DESCRIPTION, ISOLATE_USAGE } from "./isolation/command.js";
 import { internalsCommand, INTERNALS_DESCRIPTION, INTERNALS_USAGE } from "./internals/command.js";
+import { storageCommand, STORAGE_DESCRIPTION, STORAGE_USAGE } from "./storage/command.js";
 import { massAssignmentCommand, MASS_ASSIGNMENT_DESCRIPTION, MASS_ASSIGNMENT_USAGE } from "./mass-assignment/command.js";
 import { ReconAbort } from "./recon/fetcher.js";
 import { summarize, writeInventoryFile } from "./recon/inventory.js";
@@ -30,6 +31,7 @@ Usage:
 ${ANON_USAGE}
 ${ISOLATE_USAGE}
 ${INTERNALS_USAGE}
+${STORAGE_USAGE}
 ${MASS_ASSIGNMENT_USAGE}
 
 validate  Load the scope, validate it, confirm the engagement window is open.
@@ -46,6 +48,7 @@ recon     Read the target the way a stranger's browser would and write an invent
 ${ANON_DESCRIPTION}
 ${ISOLATE_DESCRIPTION}
 ${INTERNALS_DESCRIPTION}
+${STORAGE_DESCRIPTION}
 ${MASS_ASSIGNMENT_DESCRIPTION}
 
 Create a file named STOP next to the scope file to engage the kill switch.
@@ -137,7 +140,7 @@ async function run(argv: string[]): Promise<number> {
     out(VERSION);
     return ExitCode.OK;
   }
-  if (cmd !== "validate" && cmd !== "check" && cmd !== "verify" && cmd !== "purge" && cmd !== "recon" && cmd !== "anon" && cmd !== "isolate" && cmd !== "internals" && cmd !== "mass-assignment") throw new UsageError(`unknown command: ${cmd}`);
+  if (cmd !== "validate" && cmd !== "check" && cmd !== "verify" && cmd !== "purge" && cmd !== "recon" && cmd !== "anon" && cmd !== "isolate" && cmd !== "internals" && cmd !== "storage" && cmd !== "mass-assignment") throw new UsageError(`unknown command: ${cmd}`);
   if (scopePath === undefined) throw new UsageError(`${cmd} needs a scope file`);
 
   // Evidence work happens after delivery, usually after the window has closed, so it does not check the window.
@@ -153,6 +156,10 @@ async function run(argv: string[]): Promise<number> {
   if (cmd === "internals") {
     const scope = loadScope(scopePath);
     return internalsCommand(scopePath, rest, [scope.authorization.owner_name, scope.emergency_contact.name]);
+  }
+  if (cmd === "storage") {
+    const scope = loadScope(scopePath);
+    return storageCommand(scopePath, rest, [scope.authorization.owner_name, scope.emergency_contact.name]);
   }
 
   const scope = loadScope(scopePath);
