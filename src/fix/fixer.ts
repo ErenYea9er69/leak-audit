@@ -39,27 +39,6 @@ function buildPatchForFinding(f: ReportFinding): FixPatch {
     };
   }
 
-  if (f.phase === "anon" || (f.phase === "internals" && /RLS|0013|0007/i.test(f.title))) {
-    const table = safeSqlIdent(stripProjectPrefix(f.object));
-    return {
-      ...base,
-      kind: "sql",
-      patch: [
-        `-- Fix for ${f.id}: enable RLS and restrict access on ${table}`,
-        `ALTER TABLE ${table} ENABLE ROW LEVEL SECURITY;`,
-        `REVOKE ALL ON TABLE ${table} FROM anon;`,
-        `CREATE POLICY "${table.replace(/\./g, "_")}_owner_select"`,
-        `  ON ${table} FOR SELECT TO authenticated`,
-        `  USING (auth.uid() = user_id);`,
-        `CREATE POLICY "${table.replace(/\./g, "_")}_owner_update"`,
-        `  ON ${table} FOR UPDATE TO authenticated`,
-        `  USING (auth.uid() = user_id)`,
-        `  WITH CHECK (auth.uid() = user_id);`,
-      ].join("\n"),
-      regressionTest: `// Regression test for ${f.id}: anonymous read on ${table} must be denied (42501 or empty under RLS)\n-- Verify in SQL: SET ROLE anon; SELECT * FROM ${table} LIMIT 1; -- expect permission denied or 0 rows`,
-    };
-  }
-
   if (f.phase === "internals" && /security_invoker|0010/i.test(f.title)) {
     const view = safeSqlIdent(f.object);
     return {
@@ -91,6 +70,27 @@ function buildPatchForFinding(f: ReportFinding): FixPatch {
         `REVOKE EXECUTE ON FUNCTION ${fn}() FROM anon, public;`,
       ].join("\n"),
       regressionTest: `// Regression test for ${f.id}: confirm proconfig includes search_path="" and anon lacks EXECUTE on ${fn}`,
+    };
+  }
+
+  if (f.phase === "anon" || (f.phase === "internals" && /RLS|0013|0007/i.test(f.title))) {
+    const table = safeSqlIdent(stripProjectPrefix(f.object));
+    return {
+      ...base,
+      kind: "sql",
+      patch: [
+        `-- Fix for ${f.id}: enable RLS and restrict access on ${table}`,
+        `ALTER TABLE ${table} ENABLE ROW LEVEL SECURITY;`,
+        `REVOKE ALL ON TABLE ${table} FROM anon;`,
+        `CREATE POLICY "${table.replace(/\./g, "_")}_owner_select"`,
+        `  ON ${table} FOR SELECT TO authenticated`,
+        `  USING (auth.uid() = user_id);`,
+        `CREATE POLICY "${table.replace(/\./g, "_")}_owner_update"`,
+        `  ON ${table} FOR UPDATE TO authenticated`,
+        `  USING (auth.uid() = user_id)`,
+        `  WITH CHECK (auth.uid() = user_id);`,
+      ].join("\n"),
+      regressionTest: `// Regression test for ${f.id}: anonymous read on ${table} must be denied (42501 or empty under RLS)\n-- Verify in SQL: SET ROLE anon; SELECT * FROM ${table} LIMIT 1; -- expect permission denied or 0 rows`,
     };
   }
 

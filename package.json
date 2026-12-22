@@ -35,6 +35,7 @@
     "test:phase9": "npm run build && node --test dist/test/secrets-*.test.js",
     "test:phase10": "npm run build && node --test dist/test/auth-*.test.js",
     "test:phase11": "npm run build && node --test dist/test/report-*.test.js",
+    "test:phase12": "npm run build && node --test dist/test/fix-*.test.js",
     "test:review": "npm run build && node --test dist/test/review-fixes.test.js"
   },
   "dependencies": {

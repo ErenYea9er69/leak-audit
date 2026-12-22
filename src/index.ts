@@ -133,3 +133,8 @@ export type { ReportOptions } from "./report/build.js";
 export { renderHtml, renderMarkdown } from "./report/render.js";
 export { cweForPhaseCode, scoreSeverity, severityRank } from "./report/scoring.js";
 export type { AuditReport, EvidenceGrade, ReportFinding, ReportSeverity, ScopeAppendix } from "./report/types.js";
+export { buildFixPlan } from "./fix/fixer.js";
+export { diffReports, summarizeRetest } from "./fix/retest.js";
+export { toSarif } from "./fix/sarif.js";
+export type { SarifLog } from "./fix/sarif.js";
+export type { FixPatch, FixPlan, RetestDiff, RetestDiffEntry, RetestStatus } from "./fix/types.js";

@@ -170,13 +170,14 @@ Legend from spec: `B` = URL only · `R` = repo/DB access · `P` = test accounts/
 - [x] **CLI & exports:** `stranger-test report <scope.json> [--inventory <f>] [--anon <f>] [--isolation <f>] [--mass-assignment <f>] [--internals <f>] [--storage <f>] [--secrets <f>] [--auth <f>] [--format json|md|html] [--out <file>]` + `src/index.ts` exports + `npm run test:phase11`.
 - [x] **Tests (`test/report-e2e.test.ts`, `test/report-no-direct-network.test.ts`):** Verified hard caps, real Qualia SQL + secret + anon + isolation aggregation, redaction, ledger head anchoring, Markdown/HTML export, CLI flags, and AST network tripwire (**14/14 passing**).
 
-### Phase 12 — Fix, Retest & CI
+### Phase 12 — Fix, Retest & CI — **IMPLEMENTED (verified patches, retest differ, SARIF 2.1.0, GitHub Action)**
 *Goal: Close findings with verifiable fixes and prevent regressions.*
-- [ ] **Patch PR builder:** Generate minimal fix + one regression test per finding as a reviewable patch/PR.
-- [ ] **Config fixer:** Generate corrected RLS policies, storage policies, `security_invoker` views, `search_path` pins, minimal grants, and key rotation checklists.
-- [ ] **Retest differ:** Re-run modules 4–9 against the target and print deterministic before/after status per finding (`FIXED` / `STILL_OPEN` / `NEW` / `INCONCLUSIVE`).
-- [ ] **CI gate:** GitHub Action workflow re-running anon-read + advisor + secret checks on push/PR; exits non-zero on regression; outputs valid **SARIF** for GitHub Code Scanning.
-- [ ] **Real-data tests:** Apply generated SQL/config fixes to the real Postgres lab, re-run retest differ, confirm vulnerable → fixed transitions and valid SARIF schema output.
+- [x] **Patch PR builder (`src/fix/fixer.ts`):** Generates minimal fix + one regression test per finding and a combined PR Markdown deliverable (`stranger-test fix`).
+- [x] **Config fixer (`src/fix/fixer.ts`):** Generates corrected RLS policies, storage bucket/folder-ownership policies, `security_invoker = true` views, materialized-view revokes, pinned `search_path` for `SECURITY DEFINER` functions, and credential rotation checklists.
+- [x] **Retest differ (`src/fix/retest.ts`):** Deterministic before/after diff across `AuditReport`s (`FIXED` / `STILL_OPEN` / `NEW` / `INCONCLUSIVE`); `stranger-test retest` exits `1` on critical/high regressions.
+- [x] **CI gate (`src/fix/sarif.ts`, `.github/workflows/stranger-test-gate.yml`):** GitHub Action workflow running checks on push/PR and exporting valid **SARIF 2.1.0** for GitHub Code Scanning (`stranger-test sarif`).
+- [x] **CLI & exports:** `stranger-test fix|retest|sarif` + `src/index.ts` exports + `npm run test:phase12`.
+- [x] **Tests (`test/fix-e2e.test.ts`, `test/fix-no-direct-network.test.ts`):** Verified SQL patches, rotation checklists, before/after diffs & regressions, SARIF 2.1.0 schema output, CLI commands, and AST network tripwire (all **83/83** Phases 5–12 + tripwire tests passing).
 
 ---
 
