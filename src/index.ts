@@ -33,3 +33,27 @@ export { buildReproduction, curlFor, headersFor } from "./anon/repro.js";
 export type { RequestSpec, KeyMode } from "./anon/repro.js";
 export { summarizeAnon, writeAnonReportFile, sanitizeReport } from "./anon/report.js";
 export type { AnonReport, ResourceResult, Verdict, Outcome, Sensitivity, Category, SensitivityLevel } from "./anon/types.js";
+export { runIsolation } from "./isolation/run.js";
+export type { IsolationOptions } from "./isolation/run.js";
+export { loadIsolationConfig, parseIsolationConfig } from "./isolation/config.js";
+export { classifyIsolationProbe, classifyRoleControl, extractRecordIds } from "./isolation/classify.js";
+export type { ClassifiedProbe, DifferentialInput } from "./isolation/classify.js";
+export { sanitizeIsolationReport, summarizeIsolation, writeIsolationReportFile } from "./isolation/report.js";
+export { DEFAULT_ROLE_ENV, ROLE_NAMES } from "./isolation/types.js";
+export type {
+  BaselineResult,
+  BypassTarget,
+  HorizontalTarget,
+  IsolationConfig,
+  IsolationReport,
+  ProbeKind,
+  ProbeOutcome,
+  ProbeReproduction,
+  ProbeResult,
+  ProbeVerdict,
+  ResolvedRole,
+  RoleControl,
+  RoleName,
+  TenantTarget,
+  VerticalTarget,
+} from "./isolation/types.js";

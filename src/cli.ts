@@ -9,6 +9,7 @@ import { LEDGER_FILE, readLedgerState, verifyLedger } from "./ledger-format.js";
 import { createRecorder } from "./recorder.js";
 import { createRedactor } from "./redact.js";
 import { anonCommand, ANON_DESCRIPTION, ANON_USAGE } from "./anon/command.js";
+import { isolateCommand, ISOLATE_DESCRIPTION, ISOLATE_USAGE } from "./isolation/command.js";
 import { ReconAbort } from "./recon/fetcher.js";
 import { summarize, writeInventoryFile } from "./recon/inventory.js";
 import { runRecon } from "./recon/recon.js";
@@ -25,6 +26,7 @@ Usage:
   stranger-test recon <scope.json> <https-url> [--max-requests N] [--max-scripts N] [--max-maps N]
                                                [--no-exposure] [--no-source-maps] [--out <file>]
 ${ANON_USAGE}
+${ISOLATE_USAGE}
 
 validate  Load the scope, validate it, confirm the engagement window is open.
 check     Ask the guard whether a request would be allowed. Offline: nothing is sent.
@@ -38,6 +40,7 @@ recon     Read the target the way a stranger's browser would and write an invent
           Every request goes through the guard and the ledger. The inventory is written redacted to <scope>.inventory.json
           (or --out). Uses at most 40% of the remaining request budget, 300 at most, unless --max-requests says otherwise.
 ${ANON_DESCRIPTION}
+${ISOLATE_DESCRIPTION}
 
 Create a file named STOP next to the scope file to engage the kill switch.
 Exit codes: 0 ok, 2 usage, 10-14 scope problems, 20-26 guard denials, 30 transport, 40-43 evidence problems.
@@ -128,7 +131,7 @@ async function run(argv: string[]): Promise<number> {
     out(VERSION);
     return ExitCode.OK;
   }
-  if (cmd !== "validate" && cmd !== "check" && cmd !== "verify" && cmd !== "purge" && cmd !== "recon" && cmd !== "anon") throw new UsageError(`unknown command: ${cmd}`);
+  if (cmd !== "validate" && cmd !== "check" && cmd !== "verify" && cmd !== "purge" && cmd !== "recon" && cmd !== "anon" && cmd !== "isolate") throw new UsageError(`unknown command: ${cmd}`);
   if (scopePath === undefined) throw new UsageError(`${cmd} needs a scope file`);
 
   // Evidence work happens after delivery, usually after the window has closed, so it does not check the window.
@@ -169,6 +172,7 @@ async function run(argv: string[]): Promise<number> {
 
   if (cmd === "recon") return reconCommand(scope, scopePath, guard, rest);
   if (cmd === "anon") return anonCommand(scope, scopePath, guard, rest);
+  if (cmd === "isolate") return isolateCommand(scope, scopePath, guard, rest);
 
   const [method, url, ...extra] = rest;
   if (method === undefined || url === undefined || extra.length > 0) throw new UsageError("check needs <METHOD> <url>");

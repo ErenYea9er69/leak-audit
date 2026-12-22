@@ -119,7 +119,8 @@ test("header names and values are validated", () => {
   assert.throws(() => guard.evaluate({ url, headers: { "x-a": "nul\u0000" } }), InvalidRequestError);
   assert.throws(() => guard.evaluate({ url, headers: { "x-a": "y".repeat(9000) } }), InvalidRequestError);
   assert.throws(() => guard.evaluate({ url, headers: Object.fromEntries(Array.from({ length: 31 }, (_, i) => [`x-h${i}`, "1"])) }), InvalidRequestError);
-  assert.doesNotThrow(() => guard.evaluate({ url, headers: { apikey: "k", authorization: "Bearer t", prefer: "count=exact" } }));
+  assert.throws(() => guard.evaluate({ url, headers: { prefer: "count=exact" } }), InvalidRequestError);
+  assert.doesNotThrow(() => guard.evaluate({ url, headers: { apikey: "k", authorization: "Bearer t", prefer: "count=estimated" } }));
 });
 
 test("request bodies are strings of bounded size", () => {

@@ -13,17 +13,23 @@ export interface RequestSpec {
   keyMode: KeyMode;
   /** Headers other than the key: Prefer, Accept-Profile. */
   extra: Readonly<Record<string, string>>;
+  /** Env var name for the apikey header in curl output. Defaults to ANON_KEY. */
+  keyVar?: string;
+  /** Env var name for the Authorization Bearer header when distinct from apikey (e.g. USER_A_TOKEN). */
+  bearerVar?: string;
 }
 
 export const KEY_VAR = "ANON_KEY";
 
-/** The headers to send. `key` is needed unless keyMode is "none". */
-export function headersFor(spec: RequestSpec, key?: string): Record<string, string> {
+/** The headers to send. `key` is needed unless keyMode is "none". Pass `bearer` when Authorization uses a user JWT separate from apikey. */
+export function headersFor(spec: RequestSpec, key?: string, bearer?: string): Record<string, string> {
   const h: Record<string, string> = { ...spec.extra };
   if (spec.keyMode !== "none") {
     if (key === undefined) throw new Error("headersFor: the request carries a key and none was given");
     h["apikey"] = key;
-    if (spec.keyMode === "apikey+bearer") h["Authorization"] = `Bearer ${key}`;
+    if (spec.keyMode === "apikey+bearer") h["Authorization"] = `Bearer ${bearer ?? key}`;
+  } else if (bearer !== undefined) {
+    h["Authorization"] = `Bearer ${bearer}`;
   }
   return h;
 }
@@ -33,11 +39,14 @@ export function shellQuote(s: string): string {
   return `'${s.replace(/'/g, `'\\''`)}'`;
 }
 
-/** The request as one copy-paste curl command, the key read from the environment. */
+/** The request as one copy-paste curl command, the key and token read from the environment. */
 export function curlFor(spec: RequestSpec): string {
+  const keyVar = spec.keyVar ?? KEY_VAR;
+  const bearerVar = spec.bearerVar ?? keyVar;
   const lines = [`curl -sS -i ${shellQuote(spec.url)}`];
-  if (spec.keyMode !== "none") lines.push(`-H "apikey: $${KEY_VAR}"`);
-  if (spec.keyMode === "apikey+bearer") lines.push(`-H "Authorization: Bearer $${KEY_VAR}"`);
+  if (spec.keyMode !== "none") lines.push(`-H "apikey: $${keyVar}"`);
+  if (spec.keyMode === "apikey+bearer") lines.push(`-H "Authorization: Bearer $${bearerVar}"`);
+  else if (spec.bearerVar !== undefined) lines.push(`-H "Authorization: Bearer $${spec.bearerVar}"`);
   for (const [k, v] of Object.entries(spec.extra)) lines.push(`-H ${shellQuote(`${k}: ${v}`)}`);
   return lines.join(" \\\n  ");
 }

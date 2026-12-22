@@ -4,12 +4,11 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
 import { BudgetExceededError, createGuard, fileBudget, loadScope, memoryBudget, parseScope } from "../src/index.js";
 import { PROJECT, fakeEnv, scopeObject } from "./helpers.js";
 
 const OK = `${PROJECT}/rest/v1/profiles?limit=1`;
-const BUDGET_JS = fileURLToPath(new URL("../src/budget.js", import.meta.url));
+const BUDGET_JS = new URL("../src/budget.js", import.meta.url).href;
 
 function tmp(): { dir: string; done: () => void } {
   const dir = mkdtempSync(join(tmpdir(), "st-budget-"));

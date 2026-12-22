@@ -34,7 +34,8 @@ stranger-test check    <scope.json> <METHOD> <url>
 stranger-test recon    <scope.json> <https-url> [--max-requests N] [--max-scripts N] [--max-maps N]
                                                 [--no-exposure] [--no-source-maps] [--out <file>]
 stranger-test anon     <scope.json> <https-url> [--max-requests N] [--recon-requests N] [--sample-rows 1-3]
-                                                [--table <name>]... [--endpoints] [--no-exposure] [--no-source-maps]
+                                                [--table <name>]... [--guess-tables] [--endpoints]
+                                                [--no-exposure] [--no-source-maps]
                                                 [--out <file>] [--inventory-out <file>]
 stranger-test verify   <scope.json>
 stranger-test purge    <scope.json> <report-file>
@@ -237,7 +238,7 @@ page (up to 3 redirects) → scripts → robots.txt and one sitemap → Next.js 
 | `routes.ts` | Client routes (`path: "/x"`), same-origin `/api/` paths, GraphQL paths, Next.js build id, App Router and Pages routes, server action ids, robots.txt, sitemap. A path a library writes into its own URL (`realtime-js` and `/api/broadcast`) is not the app's. |
 | `resources.ts` | Tables, buckets, RPC functions, Edge Functions, realtime tables, Firestore collections and Storage paths named in the code: `.from()`, `.rpc()`, `.functions.invoke()`, `/rest/v1/...`. Tables named only inside a `select("*, order_items(*)")` string are listed too, marked `embed`. |
 | `sourcemap.ts` | Follows `sourceMappingURL` comments, inline maps and sibling `.map` guesses. Reports whether the map is public, how many sources it lists, whether it embeds the source, whether a home directory name leaks. Embedded first-party source is scanned for names and keys. |
-| `exposure.ts` | 34 fixed paths: `.env*`, `.git/*`, `package.json`, `.npmrc`, `docker-compose.yml`, `.DS_Store`, archives, SQL dumps, `/@vite/client`, API docs, directory listings. |
+| `exposure.ts` | 39 fixed paths: `.env*`, `.git/*`, `package.json`, `.npmrc`, `docker-compose.yml`, `.DS_Store`, archives, SQL dumps, `/@vite/client`, debug endpoints, API docs, directory listings. |
 | `inventory.ts` | The result type, the redaction pass over it, the terminal summary, the atomic owner-only file write. |
 
 ### Rules recon keeps
@@ -350,9 +351,7 @@ anywhere, these tests cannot show it. `anon-live` is where that gets settled, an
 **What is not covered by a test.** A 429 and a 5xx answer from a real server, `--endpoints` against a real app, the opaque
 `sb_publishable_` key against a real gateway, `Prefer: count=planned` on a real PostgREST, and a hosted Supabase project of any kind.
 
-**Phase 1-3 tests.** The archive Phase 4 was added to held `src/`, the configuration and `scope.example.json`, but not the `test/`
-directory of Phases 1 to 3. The `test` script still lists those files. Copy your `test/` directory over this one and `npm test` runs
-everything (the `test` script now runs every `dist/test/*.test.js`, so a missing file no longer stops it); until then use `npm run test:phase4`. `npm run test:review` runs the 0.7.1 regression tests alone. Version 0.7.1 changed a few lines of Phase 1 to 3 source (see "Changes in 0.7.1"); a Phase 1-3 test that pinned the old behaviour needs the matching update listed there.
+**Phase 1-3 tests.** All Phase 1–3 test files are present in `test/` alongside the Phase 4 tests and `test/review-fixes.test.ts`, so `npm test` builds and runs every `dist/test/*.test.js`. `npm run test:review` runs the 0.7.1 regression tests alone. On Windows, tests that rely on POSIX-only primitives (`SIGKILL`, symlinks without Developer Mode, `0o600` file modes, `sh`/`bash`/`zip`) or local PostgreSQL (`PG_BIN`) require WSL/Linux or matching tools.
 
 ### Phases 1 to 3
 

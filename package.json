@@ -28,6 +28,7 @@
     "test": "npm run build && node --test dist/test/*.test.js",
     "prepublishOnly": "npm test",
     "test:phase4": "npm run build && node --test dist/test/anon-*.test.js dist/test/review-fixes.test.js",
+    "test:phase5": "npm run build && node --test dist/test/isolation-*.test.js",
     "test:review": "npm run build && node --test dist/test/review-fixes.test.js"
   },
   "dependencies": {

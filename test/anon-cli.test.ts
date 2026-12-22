@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { describe, it } from "node:test";
@@ -14,7 +14,7 @@ import { labScope, labScopeJson } from "./helpers/lab-project.js";
 // are read, before recon starts. The transport given to the guard fails the test if it is ever called.
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const CLI = [resolve(HERE, "../src/cli.js"), resolve(HERE, "../../dist/src/cli.js")].find((p) => spawnSync("test", ["-f", p]).status === 0)!;
+const CLI = [resolve(HERE, "../src/cli.js"), resolve(HERE, "../../dist/src/cli.js")].find((p) => existsSync(p))!;
 
 const scope = labScope();
 const guard = createGuard(scope, { transport: (async () => assert.fail("the network was used while reading arguments")) as typeof fetch, sleep: async () => undefined });

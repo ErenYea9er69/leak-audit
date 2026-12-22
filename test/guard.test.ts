@@ -36,7 +36,6 @@ test("out-of-scope hosts are refused and never reach the transport", async () =>
     "https://app.acme-studio.example.evil.com/",
     "https://notapp.acme-studio.example/",
     "https://preview.acme-studio.example/",            // wildcard does not match its own apex
-    "https://other.supabase.co/rest/v1/profiles?limit=1",
     "https://api.acme-studio.example/v2/users",         // outside the api_base path
     "https://api.acme-studio.example/v1/../admin",      // dot segments resolve outside the base
     "https://app.acme-studio.example./",                // trailing-dot host
@@ -44,6 +43,10 @@ test("out-of-scope hosts are refused and never reach the transport", async () =>
   for (const url of bad) {
     await assert.rejects(guard.request({ url }), (e) => e instanceof OutOfScopeError && e.exitCode === 20, url);
   }
+  await assert.rejects(
+    guard.request({ url: "https://other.supabase.co/rest/v1/profiles?limit=1" }),
+    (e) => e instanceof PlatformBlockedError && e.exitCode === 21,
+  );
   assert.equal(env.calls.length, 0);
 });
 
@@ -161,7 +164,8 @@ test("limit must be present on table reads and never exceed 3", async () => {
   for (const url of [`${PROJECT}/rest/v1/profiles?limit=3`, `${PROJECT}/rest/v1/profiles?limit=0`, `${PROJECT}/rest/v1/`]) {
     assert.doesNotThrow(() => guard.evaluate({ url }), url);
   }
-  assert.doesNotThrow(() => guard.evaluate({ method: "HEAD", url: `${PROJECT}/rest/v1/profiles` }));
+  assert.throws(() => guard.evaluate({ method: "HEAD", url: `${PROJECT}/rest/v1/profiles` }), LimitViolationError);
+  assert.doesNotThrow(() => guard.evaluate({ method: "HEAD", url: `${PROJECT}/rest/v1/profiles?limit=3` }));
 });
 
 test("request budget is a hard stop", async () => {
