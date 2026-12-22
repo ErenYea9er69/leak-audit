@@ -68,3 +68,23 @@ export type {
   MassAssignmentVerdict,
 } from "./mass-assignment/types.js";
 export type { MassAssignmentTarget } from "./isolation/types.js";
+export { runInternals, summarizeInternals } from "./internals/run.js";
+export type { InternalsOptions } from "./internals/run.js";
+export { parseAdvisorOutput } from "./internals/advisor.js";
+export { analyzeSqlFiles } from "./internals/sql.js";
+export { auditSecretKeyPaths } from "./internals/secret-paths.js";
+export type {
+  AdvisorLintInput,
+  AnonCrossRef,
+  FunctionEntry,
+  GrantEntry,
+  InternalsCategory,
+  InternalsFinding,
+  InternalsReport,
+  InternalsSeverity,
+  RlsCoverageEntry,
+  SecretKeyPathEntry,
+  SourceFileInput,
+  SqlFileInput,
+  ViewEntry,
+} from "./internals/types.js";

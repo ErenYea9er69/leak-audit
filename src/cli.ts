@@ -10,6 +10,7 @@ import { createRecorder } from "./recorder.js";
 import { createRedactor } from "./redact.js";
 import { anonCommand, ANON_DESCRIPTION, ANON_USAGE } from "./anon/command.js";
 import { isolateCommand, ISOLATE_DESCRIPTION, ISOLATE_USAGE } from "./isolation/command.js";
+import { internalsCommand, INTERNALS_DESCRIPTION, INTERNALS_USAGE } from "./internals/command.js";
 import { massAssignmentCommand, MASS_ASSIGNMENT_DESCRIPTION, MASS_ASSIGNMENT_USAGE } from "./mass-assignment/command.js";
 import { ReconAbort } from "./recon/fetcher.js";
 import { summarize, writeInventoryFile } from "./recon/inventory.js";
@@ -28,6 +29,7 @@ Usage:
                                                [--no-exposure] [--no-source-maps] [--out <file>]
 ${ANON_USAGE}
 ${ISOLATE_USAGE}
+${INTERNALS_USAGE}
 ${MASS_ASSIGNMENT_USAGE}
 
 validate  Load the scope, validate it, confirm the engagement window is open.
@@ -43,6 +45,7 @@ recon     Read the target the way a stranger's browser would and write an invent
           (or --out). Uses at most 40% of the remaining request budget, 300 at most, unless --max-requests says otherwise.
 ${ANON_DESCRIPTION}
 ${ISOLATE_DESCRIPTION}
+${INTERNALS_DESCRIPTION}
 ${MASS_ASSIGNMENT_DESCRIPTION}
 
 Create a file named STOP next to the scope file to engage the kill switch.
@@ -134,7 +137,7 @@ async function run(argv: string[]): Promise<number> {
     out(VERSION);
     return ExitCode.OK;
   }
-  if (cmd !== "validate" && cmd !== "check" && cmd !== "verify" && cmd !== "purge" && cmd !== "recon" && cmd !== "anon" && cmd !== "isolate" && cmd !== "mass-assignment") throw new UsageError(`unknown command: ${cmd}`);
+  if (cmd !== "validate" && cmd !== "check" && cmd !== "verify" && cmd !== "purge" && cmd !== "recon" && cmd !== "anon" && cmd !== "isolate" && cmd !== "internals" && cmd !== "mass-assignment") throw new UsageError(`unknown command: ${cmd}`);
   if (scopePath === undefined) throw new UsageError(`${cmd} needs a scope file`);
 
   // Evidence work happens after delivery, usually after the window has closed, so it does not check the window.
@@ -146,6 +149,10 @@ async function run(argv: string[]): Promise<number> {
     const [reportPath, ...extra] = rest;
     if (reportPath === undefined || extra.length > 0) throw new UsageError("purge needs <scope.json> <report-file>");
     return purgeEvidence(loadScope(scopePath), scopePath, reportPath);
+  }
+  if (cmd === "internals") {
+    const scope = loadScope(scopePath);
+    return internalsCommand(scopePath, rest, [scope.authorization.owner_name, scope.emergency_contact.name]);
   }
 
   const scope = loadScope(scopePath);

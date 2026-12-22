@@ -118,16 +118,18 @@ Legend from spec: `B` = URL only · `R` = repo/DB access · `P` = test accounts/
 - [x] **Response over-exposure trace (`src/mass-assignment/run.ts`):** With a real Phase 4 report and supplied real UI source/bundles, checks sensitive returned field names against textual bundle references. This is a static trace, not proof that a referenced field is visibly rendered.
 - [ ] **Real-data tests:** Not run. No authorized Phase 6 canary scope, actor credential, or restore-role credential is configured in this workspace. A build is not counted as a live-data test; verified staging data is still required.
 
-### Phase 7 — Supabase Internals (`R`)
+### Phase 7 — Supabase Internals (`R`) — **IMPLEMENTED (offline SQL/advisor/server audit verified; live `pg_*` pending)**
 *Goal: Explain root causes and eliminate blind spots (e.g., `200 []` empty vs RLS-protected).*
-- [ ] **Advisor ingest:** Parse/ingest Supabase Security Advisor output (JSON/API or CLI export), specifically handling `0013` (RLS disabled), `0007` (policy without RLS), `0010` (security definer view), plus related lints.
-- [ ] **RLS coverage check:** Inspect DB/migrations to list every exposed table with RLS disabled or missing per-operation policies (`SELECT`, `INSERT`, `UPDATE`, `DELETE`). Cross-reference Phase 4's `200 []` caveats.
-- [ ] **Policy logic review:** Static SQL + live `pg_policies` check for missing `WITH CHECK`, `TO public` instead of `authenticated`, `USING (true)` / `OR true`, unsafe `auth.uid()` null handling, and user-editable claims in `user_metadata`.
-- [ ] **View bypass check:** Detect views missing `security_invoker = true` and exposed materialized views (which ignore RLS).
-- [ ] **Definer function check:** Detect `SECURITY DEFINER` functions with unpinned `search_path`, executable by `anon`/`authenticated`, and RPC-exposed.
-- [ ] **Grant hygiene:** Audit `anon` and `authenticated` privileges on tables, views, sequences, and functions (including default privileges).
-- [ ] **Secret-key path audit:** Scan server/Edge Function source code for every path using `service_role` / `sb_secret_` without an explicit authorization check.
-- [ ] **Real-data tests:** Run against real SQL migrations (including `test/real/qualia/supabase/migrations/` and real Postgres system catalogs `pg_class`, `pg_policies`, `pg_proc`, `information_schema`).
+- [x] **Advisor ingest (`src/internals/advisor.ts`):** Parses Supabase Security Advisor JSON exports (array, `{ lints }`, `{ result }`, `{ data }`), mapping `0013` (RLS disabled), `0007` (policy without RLS), `0010` (security definer view), `0011`, `0014`, `0016`, `0024`.
+- [x] **RLS coverage check (`src/internals/sql.ts`):** Parses SQL migrations to list exposed tables with RLS disabled (`0013`/`0007`) or missing per-operation policies (`SELECT`, `INSERT`, `UPDATE`, `DELETE`). Cross-references Phase 4's `200 []` caveats (`src/internals/run.ts`).
+- [x] **Policy logic review (`src/internals/sql.ts`):** Flags missing `WITH CHECK`, explicit/omitted `TO public`, `USING (true)` / `WITH CHECK (true)` / `OR true`, unsafe `auth.uid()` inequality without `IS NOT NULL`, and user-editable `user_metadata` claims.
+- [x] **View bypass check (`src/internals/sql.ts`):** Detects views missing `security_invoker = true` (`0010`) and exposed materialized views (`0016`).
+- [x] **Definer function check (`src/internals/sql.ts`):** Detects `SECURITY DEFINER` functions with unpinned `search_path` (`0011`) or exposed to `anon`/`public`.
+- [x] **Grant hygiene (`src/internals/sql.ts`):** Audits `GRANT` privileges and `ALTER DEFAULT PRIVILEGES` targeting `anon`/`authenticated`/`public`.
+- [x] **Secret-key path audit (`src/internals/secret-paths.ts`):** Scans server/Edge Function source code for `service_role` / `sb_secret_` / `SUPABASE_SERVICE_ROLE_KEY` paths without an explicit authorization check (never stores raw secret values).
+- [x] **CLI & exports:** `stranger-test internals <scope.json> [--advisor <file>] [--sql <file-or-dir>]... [--server <file-or-dir>]... [--anon-report <file>] [--out <file>]` + `src/index.ts` exports + `npm run test:phase7`.
+- [x] **Real-data tests (`test/internals-e2e.test.ts`, `test/internals-no-direct-network.test.ts`):** Verified against the real Qualia Supabase migration (`test/real/qualia/supabase/migrations/`), SQL DDL patterns, advisor JSON lints, server code paths, Phase 4 cross-referencing, and AST network tripwire (**18/18 passing**).
+- [ ] **Live PostgreSQL system catalog (`pg_class`, `pg_policies`, `pg_proc`) inspection:** Pending PostgreSQL 16+ / direct DB access.
 
 ### Phase 8 — Storage & Realtime (`B`, `B/P`, `R`)
 *Goal: Verify storage objects and realtime channels cannot leak foreign or private data.*

@@ -1,0 +1,84 @@
+import type { InternalsFinding, SecretKeyPathEntry, SourceFileInput } from "./types.js";
+
+// Scans server / Edge Function source files for paths using Supabase service_role or sb_secret_ keys
+// without an explicit authorization check in the same file. Never stores raw secret values.
+
+const SECRET_PATTERNS: readonly { re: RegExp; kind: SecretKeyPathEntry["kind"]; label: string }[] = [
+  { re: /\bSUPABASE_SERVICE_ROLE_KEY\b|\bSERVICE_ROLE_KEY\b/, kind: "service_role_env", label: "service_role env var reference" },
+  { re: /sb_secret_[A-Za-z0-9_-]{8,}/, kind: "sb_secret_literal", label: "hardcoded sb_secret_ key" },
+  { re: /["']service_role["']/, kind: "service_role_literal", label: "service_role literal reference" },
+  { re: /\bcreateClient\s*\([^)]*(?:service|admin|secret)/i, kind: "admin_client", label: "admin/service createClient() call" },
+];
+
+const AUTHZ_SIGNALS: readonly { re: RegExp; label: string }[] = [
+  { re: /\.auth\.getUser\s*\(/, label: "supabase.auth.getUser()" },
+  { re: /\.auth\.getClaims\s*\(/, label: "supabase.auth.getClaims()" },
+  { re: /\bverifyJwt\b|\bjwtVerify\b|\bgetServerSession\b|\brequireAuth\b|\brequireAdmin\b/, label: "explicit auth verifier" },
+  { re: /\brole\s*===\s*["']admin["']|\bis_admin\b|\bhasRole\s*\(/, label: "role check" },
+  { re: /\bauthorization\b/i, label: "Authorization header check" },
+];
+
+export function auditSecretKeyPaths(files: readonly SourceFileInput[]): {
+  entries: SecretKeyPathEntry[];
+  findings: InternalsFinding[];
+} {
+  const entries: SecretKeyPathEntry[] = [];
+  const findings: InternalsFinding[] = [];
+  let seq = 0;
+
+  for (const file of files) {
+    const authzSignals: string[] = [];
+    for (const s of AUTHZ_SIGNALS) {
+      if (s.re.test(file.content)) authzSignals.push(s.label);
+    }
+    const hasAuthzCheck = authzSignals.length > 0;
+    const lines = file.content.split(/\r?\n/);
+
+    lines.forEach((lineText, idx) => {
+      const trimmed = lineText.trim();
+      if (trimmed.startsWith("//") || trimmed.startsWith("*")) return;
+      for (const pat of SECRET_PATTERNS) {
+        if (!pat.re.test(lineText)) continue;
+        const entry: SecretKeyPathEntry = {
+          file: file.name,
+          line: idx + 1,
+          kind: pat.kind,
+          hasAuthzCheck,
+          authzSignals,
+        };
+        entries.push(entry);
+
+        if (pat.kind === "sb_secret_literal") {
+          findings.push({
+            id: `sk.${++seq}.hardcoded_secret`,
+            category: "secret_key_path",
+            severity: "critical",
+            code: "hardcoded_sb_secret",
+            title: "Hardcoded sb_secret_ key in server code",
+            object: file.name,
+            detail: "A literal sb_secret_ key appears in source code (value redacted and never stored).",
+            file: file.name,
+            line: idx + 1,
+            remediation: "Rotate the key immediately and load it from environment secrets instead.",
+          });
+        } else if (!hasAuthzCheck) {
+          findings.push({
+            id: `sk.${++seq}.unchecked_service_role`,
+            category: "secret_key_path",
+            severity: "high",
+            code: "service_role_without_authz",
+            title: "Privileged service_role path without explicit authorization check",
+            object: file.name,
+            detail: `Detected ${pat.label} without a recognized auth/role check in the same file.`,
+            file: file.name,
+            line: idx + 1,
+            remediation: "Verify the caller's session and authorization before executing service_role operations.",
+          });
+        }
+        break;
+      }
+    });
+  }
+
+  return { entries, findings };
+}
