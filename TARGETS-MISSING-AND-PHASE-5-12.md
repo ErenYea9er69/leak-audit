@@ -11,6 +11,8 @@ Generated from a code and test audit against [app-target-of-features.md](./app-t
 | Check | Result | Detail |
 |---|---|---|
 | `npm install` + `npm run build` | **PASS** | Installed `pg` and `@types/pg`; `tsc -p tsconfig.json` exited 0 cleanly. |
+| Phase 6 TypeScript build | **PASS** | `npm run build` after the Phase 6 implementation exited 0. This verifies compilation only, not a live field-injection result. |
+| Phase 6 live canary probe | **NOT RUN** | No authorized Phase 6 scope, actor token, restore-role token, or canary row is configured in this workspace. |
 | Fixed Phase 1–4 + 0.7.1 regression tests | **PASS** | `guard.test.js`, `hardening.test.js`, `budget.test.js`, `anon-cli.test.js`, and new `review-fixes.test.js`: **70 passed, 0 failed, 0 skipped**. |
 | `test/review-fixes.test.ts` | **PASS (added)** | Created covering all 8 documented 0.7.1 fixes (`npm run test:review` passes). |
 | Remaining Windows-only failures from initial full run | **ENV BLOCKED (12)** | Initial run had 297 pass / 19 fail / 2 skip; 7 failures are now fixed & passing (above). Remaining 12 are OS/binary limits on Windows: `anon-repro` (4, WSL `bash`), `cli.test` `sh | head` (1), `ledger.test` `SIGKILL` (3) & `symlink EPERM` (1), `recon-e2e` `zip ENOENT` (2), `recon-guard` `mode & 0o077` (1). |
@@ -111,10 +113,10 @@ Legend from spec: `B` = URL only · `R` = repo/DB access · `P` = test accounts/
 
 ### Phase 6 — Property-Level & Mass Assignment (`P`)
 *Goal: Prove whether clients can overwrite privileged fields or read hidden sensitive fields.*
-- [ ] **Field-injection probe:** Add privileged/sensitive fields (`role`, `is_admin`, `owner_id`, `tenant_id`, `price`, `credits`, `subscription_status`, etc.) to create/update payloads against declared **canary** tables/endpoints only.
-- [ ] **Stored-record diff:** Re-read the canary record after the write and report exactly which injected fields persisted vs were stripped/rejected (clean up/restore canary state when done).
-- [ ] **Response over-exposure check:** Compare fields returned by API/PostgREST responses against fields actually referenced/displayed by the app's UI bundles (flag sensitive fields like hashes, internal flags, billing fields, foreign IDs).
-- [ ] **Real-data tests:** Real tables/endpoints (vulnerable vs hardened triggers/column grants/DTO allowlists), verified directly against stored DB rows.
+- [x] **Field-injection update probe (`src/mass-assignment/run.ts`):** Sends operator-supplied fields and values only to an existing row in a scope-declared `canary_*` table. Requires an actor role plus a real restore-role positive control; service-role and secret-class credentials remain refused by the Phase 5 config loader. Create requests are explicitly not tested.
+- [x] **Stored-record diff and cleanup (`src/mass-assignment/run.ts`):** Re-reads the live canary row, compares each injected property in memory, reports field names and `PERSISTED` / `NOT_PERSISTED` / `INCONCLUSIVE`, restores every changed field, and verifies the restored values. IDs and row values do not enter the report.
+- [x] **Response over-exposure trace (`src/mass-assignment/run.ts`):** With a real Phase 4 report and supplied real UI source/bundles, checks sensitive returned field names against textual bundle references. This is a static trace, not proof that a referenced field is visibly rendered.
+- [ ] **Real-data tests:** Not run. No authorized Phase 6 canary scope, actor credential, or restore-role credential is configured in this workspace. A build is not counted as a live-data test; verified staging data is still required.
 
 ### Phase 7 — Supabase Internals (`R`)
 *Goal: Explain root causes and eliminate blind spots (e.g., `200 []` empty vs RLS-protected).*

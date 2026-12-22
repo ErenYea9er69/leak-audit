@@ -1,7 +1,7 @@
 {
   "name": "stranger-test",
   "version": "0.7.1",
-  "description": "Stranger Test audit. Phase 1: scope and authorization guard. Phase 2: evidence ledger, redactor, data minimizer, auto-purge, recorder. Phase 3: recon (stack fingerprint, bundle config, source maps, routes, resources, exposed files). Phase 4: anonymous access (anon table and function reads, sensitivity classifier, row-count estimate, reproduction builder).",
+  "description": "Stranger Test audit. Phases 1-3: scope guard, evidence and recon. Phase 4: anonymous access. Phase 5: account isolation. Phase 6: canary-only property and mass-assignment checks.",
   "type": "module",
   "license": "UNLICENSED",
   "bin": {
@@ -29,6 +29,7 @@
     "prepublishOnly": "npm test",
     "test:phase4": "npm run build && node --test dist/test/anon-*.test.js dist/test/review-fixes.test.js",
     "test:phase5": "npm run build && node --test dist/test/isolation-*.test.js",
+    "test:phase6": "npm run build && node --test dist/test/mass-assignment-*.test.js",
     "test:review": "npm run build && node --test dist/test/review-fixes.test.js"
   },
   "dependencies": {

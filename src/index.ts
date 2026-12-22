@@ -57,3 +57,14 @@ export type {
   TenantTarget,
   VerticalTarget,
 } from "./isolation/types.js";
+export { runMassAssignment, summarizeMassAssignment } from "./mass-assignment/run.js";
+export type { MassAssignmentOptions } from "./mass-assignment/run.js";
+export type {
+  ExposureFieldResult,
+  FieldInjectionResult,
+  FieldInjectionVerdict,
+  MassAssignmentReport,
+  MassAssignmentResult,
+  MassAssignmentVerdict,
+} from "./mass-assignment/types.js";
+export type { MassAssignmentTarget } from "./isolation/types.js";

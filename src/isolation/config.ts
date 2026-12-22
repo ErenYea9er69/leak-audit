@@ -3,7 +3,7 @@ import { z } from "zod";
 import { InvalidRequestError, ScopeInvalidError, ScopeNotFoundError, StrangerTestError } from "../errors.js";
 import { classifyKey, fingerprint12 } from "../recon/keys.js";
 import { findDuplicateKey } from "../scope.js";
-import { DEFAULT_ROLE_ENV, ROLE_NAMES, type IsolationConfig, type ResolvedRole, type RoleName } from "./types.js";
+import { DEFAULT_ROLE_ENV, ROLE_NAMES, type IsolationConfig, type MassAssignmentTarget, type ResolvedRole, type RoleName } from "./types.js";
 
 // Loads and validates the Phase 5 two-account isolation config.
 // Prefer `tokenEnv` / `anonKeyEnv` so credentials stay in environment variables rather than JSON on disk.
@@ -85,6 +85,21 @@ const bypassSchema = z.strictObject({
   note: z.string().max(300).optional(),
 });
 
+const massAssignmentSchema = z.strictObject({
+  name: z.string().trim().min(1).max(120),
+  projectRef: z.string().regex(/^[a-z]{20}$/, "projectRef must be a Supabase project ref"),
+  table: z.string().regex(/^canary_[a-z0-9_]{1,56}$/, "Phase 6 only writes to a canary_<name> table"),
+  idColumn: z.string().regex(IDENT),
+  recordId: z.string().regex(SAFE_VALUE, "recordId must be a literal id value, not a filter expression"),
+  ownerColumn: z.string().regex(IDENT),
+  ownerId: z.string().regex(SAFE_VALUE, "ownerId must be a literal id value"),
+  actorRole: z.enum(ROLE_NAMES).default("user_a"),
+  restoreRole: z.enum(ROLE_NAMES).default("admin_test_org"),
+  injected: z.record(z.string().regex(IDENT), z.unknown()).refine((v) => Object.keys(v).length > 0 && Object.keys(v).length <= 40, {
+    message: "injected must contain 1-40 field names",
+  }),
+});
+
 const rawConfigSchema = z.strictObject({
   version: z.literal(1),
   supabaseUrl: z.string().url().max(500).optional(),
@@ -101,6 +116,7 @@ const rawConfigSchema = z.strictObject({
   vertical: z.array(verticalSchema).max(100).default([]),
   tenant: z.array(tenantSchema).max(100).default([]),
   bypass: z.array(bypassSchema).max(100).default([]),
+  mass_assignment: z.array(massAssignmentSchema).max(20).default([]),
 });
 
 function assertNotSecret(value: string, label: string): void {
@@ -164,6 +180,21 @@ export function parseIsolationConfig(raw: unknown, env: NodeJS.ProcessEnv = proc
     roles[roleName] = resolved;
   }
 
+  const massAssignment: MassAssignmentTarget[] = data.mass_assignment.map((target) => ({
+    ...target,
+    actorRole: target.actorRole,
+    restoreRole: target.restoreRole,
+  }));
+  for (const target of massAssignment) {
+    let bytes: number;
+    try {
+      bytes = Buffer.byteLength(JSON.stringify(target.injected), "utf8");
+    } catch {
+      throw new ScopeInvalidError(`mass_assignment target ${target.name}: injected values must be JSON serializable`);
+    }
+    if (bytes > 48 * 1024) throw new ScopeInvalidError(`mass_assignment target ${target.name}: injected values exceed 48 KiB`);
+  }
+
   return {
     ...(data.supabaseUrl !== undefined ? { supabaseUrl: data.supabaseUrl } : {}),
     ...(anonKey !== undefined ? { anonKey } : {}),
@@ -173,6 +204,7 @@ export function parseIsolationConfig(raw: unknown, env: NodeJS.ProcessEnv = proc
     vertical: data.vertical,
     tenant: data.tenant,
     bypass: data.bypass,
+    massAssignment,
   };
 }
 

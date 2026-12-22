@@ -128,8 +128,24 @@ export interface IsolationConfig {
   vertical: VerticalTarget[];
   tenant: TenantTarget[];
   bypass: BypassTarget[];
+  /** Phase 6 update-only field injection probes. Every target must be a declared canary row. */
+  massAssignment: MassAssignmentTarget[];
   /** Whether to also run reverse horizontal/tenant probes (user_b -> user_a / tenant_2 -> user_a) when IDs are provided. */
   checkPostureNotes?: string;
+}
+
+export interface MassAssignmentTarget {
+  name: string;
+  projectRef: string;
+  table: string;
+  idColumn: string;
+  recordId: string;
+  ownerColumn: string;
+  ownerId: string;
+  actorRole: RoleName;
+  restoreRole: RoleName;
+  /** Explicit operator-supplied values. Values are sent only to this declared canary row and never written to reports. */
+  injected: Record<string, unknown>;
 }
 
 export interface RoleControl {
