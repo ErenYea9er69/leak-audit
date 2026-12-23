@@ -20,6 +20,7 @@ import { reportCommand, REPORT_DESCRIPTION, REPORT_USAGE } from "./report/comman
 import { fixCommand, retestCommand, sarifCommand, FIX_DESCRIPTION, FIX_USAGE } from "./fix/command.js";
 import { massAssignmentCommand, MASS_ASSIGNMENT_DESCRIPTION, MASS_ASSIGNMENT_USAGE } from "./mass-assignment/command.js";
 import { ReconAbort } from "./recon/fetcher.js";
+import { webCommand, WEB_DESCRIPTION, WEB_USAGE } from "./web/command.js";
 import { summarize, writeInventoryFile } from "./recon/inventory.js";
 import { runRecon } from "./recon/recon.js";
 import { assertWindowOpen, engagementId, loadScope, parseScope, type Scope } from "./scope.js";
@@ -36,6 +37,7 @@ Usage:
   stranger-test purge <scope.json> <report-file>
   stranger-test recon <scope.json> <https-url> [--max-requests N] [--max-scripts N] [--max-maps N]
                                                [--no-exposure] [--no-source-maps] [--out <file>]
+  ${WEB_USAGE}
 ${ANON_USAGE}
 ${ISOLATE_USAGE}
 ${INTERNALS_USAGE}
@@ -59,6 +61,7 @@ recon     Read the target the way a stranger's browser would and write an invent
           public code, routes, source maps, exposed files. GET and HEAD only; nothing is sent to a backend it finds.
           Every request goes through the guard and the ledger. The inventory is written redacted to <scope>.inventory.json
           (or --out). Uses at most 40% of the remaining request budget, 300 at most, unless --max-requests says otherwise.
+${WEB_DESCRIPTION}
 ${ANON_DESCRIPTION}
 ${ISOLATE_DESCRIPTION}
 ${INTERNALS_DESCRIPTION}
@@ -158,7 +161,7 @@ async function run(argv: string[]): Promise<number> {
     out(VERSION);
     return ExitCode.OK;
   }
-  if (cmd !== "init" && cmd !== "quick" && cmd !== "validate" && cmd !== "check" && cmd !== "verify" && cmd !== "purge" && cmd !== "recon" && cmd !== "anon" && cmd !== "isolate" && cmd !== "internals" && cmd !== "storage" && cmd !== "secrets" && cmd !== "auth" && cmd !== "report" && cmd !== "fix" && cmd !== "retest" && cmd !== "sarif" && cmd !== "mass-assignment") throw new UsageError(`unknown command: ${cmd}`);
+  if (cmd !== "init" && cmd !== "quick" && cmd !== "validate" && cmd !== "check" && cmd !== "verify" && cmd !== "purge" && cmd !== "recon" && cmd !== "anon" && cmd !== "isolate" && cmd !== "internals" && cmd !== "storage" && cmd !== "secrets" && cmd !== "auth" && cmd !== "report" && cmd !== "fix" && cmd !== "retest" && cmd !== "sarif" && cmd !== "mass-assignment" && cmd !== "web") throw new UsageError(`unknown command: ${cmd}`);
   if (scopePath === undefined) throw new UsageError(cmd === "init" || cmd === "quick" ? `${cmd} needs <https-url>` : `${cmd} needs a scope file`);
 
   if (cmd === "quick") return quickCommand(scopePath, rest, out);
@@ -271,7 +274,12 @@ async function run(argv: string[]): Promise<number> {
     out("authorization and owner details came from the operator; review the generated targets and request limits before running.");
     out("next:");
     out(`  stranger-test validate ${outFile}`);
-    out(`  stranger-test anon ${outFile} ${urlSupabaseRef !== undefined ? `https://${urlSupabaseRef}.supabase.co` : `https://${targetHost}`}`);
+    if (urlSupabaseRef !== undefined) {
+      out(`  stranger-test anon ${outFile} https://${urlSupabaseRef}.supabase.co`);
+    } else {
+      out(`  stranger-test recon ${outFile} https://${targetHost}`);
+      out(`  stranger-test web ${outFile} https://${targetHost}`);
+    }
     return ExitCode.OK;
   }
 
@@ -352,6 +360,7 @@ async function run(argv: string[]): Promise<number> {
   }
 
   if (cmd === "recon") return reconCommand(scope, scopePath, guard, rest);
+  if (cmd === "web") return webCommand(scope, scopePath, guard, createRecorder(guard, createLedger(scope)), rest, out);
   if (cmd === "anon") return anonCommand(scope, scopePath, guard, rest);
   if (cmd === "isolate") return isolateCommand(scope, scopePath, guard, rest);
   if (cmd === "mass-assignment") return massAssignmentCommand(scope, scopePath, guard, rest);

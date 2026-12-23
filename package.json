@@ -1,7 +1,7 @@
 {
   "name": "stranger-test",
   "version": "0.1.0",
-  "description": "Evidence-led Supabase security checks with bounded read-only probes and canary-only write tests.",
+  "description": "Evidence-led web application security checks with bounded read-only probes and canary-only write tests.",
   "type": "module",
   "engines": {
     "node": ">=22.0.0"

@@ -141,3 +141,6 @@ export { diffReports, summarizeRetest } from "./fix/retest.js";
 export { toSarif } from "./fix/sarif.js";
 export type { SarifLog } from "./fix/sarif.js";
 export type { FixPatch, FixPlan, RetestDiff, RetestDiffEntry, RetestStatus } from "./fix/types.js";
+export { analyzeCors, analyzeWebHeaders, classifyCors, summarizeWebFindings } from "./web/checks.js";
+export type { WebFinding, WebGrade, WebObservation, WebSeverity } from "./web/checks.js";
+export { webCommand, WEB_DESCRIPTION, WEB_USAGE } from "./web/command.js";

@@ -1,14 +1,14 @@
 # Stranger Test
 
-Stranger Test audits Supabase exposure with explicit scope, request budgets, an append-only evidence ledger, and evidence grades. It does not send service-role or secret keys. It never writes to ordinary application tables.
+Stranger Test is an evidence-led web application exposure auditor. It checks public assets, HTTP security posture, secrets, authentication/session signals, APIs, storage, and selected backend controls. Supabase is one supported backend, not a requirement for the general web phases. Every live request uses explicit scope, a shared request budget, an append-only evidence ledger, and evidence grades. It never sends service-role or secret keys and never writes to ordinary application tables.
 
 ## Requirements
 
 - Node.js 22 or newer.
-- An authorized Supabase project.
-- A publishable Supabase key for anonymous checks.
-- For two-account isolation, real test-user tokens stored in environment variables.
-- For write testing, a dedicated `canary_*` table and explicit `canary_write` authorization.
+- An authorized HTTPS website or API origin included in the scope.
+- A Supabase publishable key only when running Supabase-specific checks.
+- Dedicated test-user tokens for authenticated isolation checks.
+- A dedicated `canary_*` table and explicit `canary_write` authorization only when using the Supabase canary write phase.
 
 ## Install and test
 
@@ -19,6 +19,35 @@ npm test
 ```
 
 The CLI entry point after building is `node dist/src/cli.js`. The package also exposes the `stranger-test` executable when installed.
+
+
+## General website audit
+
+Create a scope for your website origin, not a Supabase URL:
+
+```sh
+node dist/src/cli.js init https://your-product.example \
+  --owner "Your name" --email "you@example.com" \
+  --permission "approved-test-123" --environment staging
+```
+
+Validate the scope, then run the public attack-surface inventory:
+
+```sh
+node dist/src/cli.js validate scope.json
+node dist/src/cli.js recon scope.json https://your-product.example
+```
+
+Run the new general web posture phase:
+
+```sh
+node dist/src/cli.js web scope.json https://your-product.example \
+  --path /login --path /pricing --path /api/health
+```
+
+The `web` command sends only bounded `HEAD` and `OPTIONS` requests. It checks observed security headers, CORS behavior using a controlled untrusted Origin, visible session-cookie flags, and technology banners. It writes `scope.json.web.json` with file permissions restricted to the current user. It does not replay authenticated actions or send injection payloads.
+
+The recon inventory and the web posture report are separate outputs today. The unified report does not yet merge the new web results. See `security-coverage-plan.md` for the section-by-section expansion roadmap.
 
 ## Fast, read-only check
 
@@ -104,6 +133,8 @@ Every mutation, readback, and restoration goes through the scope guard and ledge
 - `TRACED` means static SQL/source analysis or a manually supplied catalog snapshot supports the finding. It does not establish deployed runtime state.
 - Canary write findings prove the tested mechanism on the declared canary table only. Real-table write risk remains `TRACED`; the tool does not mutate real application rows.
 - GraphQL checks send a metadata-only `__typename` selection. They do not grade PII column visibility.
+- The new `web` phase checks exact HEAD/OPTIONS responses. Missing headers are configuration findings, not proof of an exploitable leak. CORS reflection with credentials is a stronger finding; wildcard CORS is informational by itself.
+- TLS certificate-chain/expiry, DNS posture, full authenticated web workflows, generic injection tests, cloud IAM, dependency advisories, business logic, and AI-specific testing are not part of the current web phase.
 - Server Actions and arbitrary application POST handlers remain untested. Source review can trace server-side key usage, but a route name does not prove a POST body is safe to replay.
 - Table coverage reports names found in public code and explicit `--table` flags. Guessed names and server hints appear separately. This is not a count of every deployed table.
 - Each readable table's first response is limited to one row. Sensitivity grading combines that row with up to two more rows from a separate bounded request, so the sample never exceeds three rows. It prefers newest rows when a recognized timestamp column exists; otherwise it selects a bounded random offset. If the count estimate is unavailable, the random offset falls within the first 100 rows. `returned` describes the first response; `sensitivity.rowsLooked` describes the complete sample.
@@ -122,4 +153,4 @@ After delivering the report, purge captured response bodies while preserving the
 node dist/src/cli.js purge scope.json scope.json.anon.json
 ```
 
-The ledger contains request metadata and integrity hashes. Review output files before sharing them.
+The ledger contains request metadata and integrity hashes. Review output files before sharing them. See `app-target.md` and `security-coverage-plan.md` for actual phase maturity and the planned whole-application coverage.

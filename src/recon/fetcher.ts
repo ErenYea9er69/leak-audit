@@ -54,7 +54,7 @@ export interface GetOptions {
 }
 
 export interface RequestOptions {
-  method: "GET" | "HEAD" | "POST";
+  method: "GET" | "HEAD" | "OPTIONS" | "POST";
   /** JSON only for the explicitly guard-approved read-only POST endpoints. */
   body?: string;
   headers?: Record<string, string>;

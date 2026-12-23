@@ -14,3 +14,5 @@ scope.json.*
 *.secrets.json
 *.auth.json
 *.mass-assignment.json
+*.web.json
+*.tmp

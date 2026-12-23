@@ -2,15 +2,15 @@
 
 ## Product target
 
-Stranger Test is an evidence-led Supabase security audit tool. Its buyer-facing value is a defensible answer to three different questions:
+Stranger Test is an evidence-led web application exposure auditor. Supabase is one supported backend, not the product boundary. Its target is the full application surface: browser-delivered code, first-party web routes, APIs, identity and sessions, data stores, files, integrations, cloud configuration, and deployment artifacts. Its buyer-facing value is a defensible answer to three broader questions:
 
-1. What can an anonymous visitor read with the publishable key shipped to the browser?
-2. Can one ordinary account read another account's canary records, or change restricted fields on its own canary record?
-3. Which risks can the repository, policy catalog, and source code trace without claiming a live exploit?
+1. What can an anonymous visitor discover or read through the public website, browser assets, APIs, and exposed files?
+2. What can each tested user role or tenant access, including records and fields outside its boundary?
+3. Which deployment, code, identity, integration, and configuration risks can the tool prove live or trace from supplied source and config without claiming an exploit it did not run?
 
-The product currently ships as a Node.js CLI and TypeScript library. It does not ship a web dashboard or a hosted paste-a-URL scanner. The smallest self-serve path is the `quick` CLI command. The full engagement remains an operator-led audit that uses a signed scope, role tokens, catalog input, and dedicated canary rows.
+The product ships as a Node.js CLI and TypeScript library. It has no web dashboard or hosted paste-a-URL scanner. The general website workflow is `recon` plus the new `web` command. The `quick` command remains Supabase-specific. Deeper engagement uses a signed scope, test roles, source/config input, provider adapters, and disposable canary data where writes are needed.
 
-The target user includes Supabase developers using Lovable, Bolt, and similar app builders. A developer should be able to run the quick anonymous check without first preparing two accounts or write canaries. Consultants can use the same CLI for a deeper, auditable engagement. Do not market consultant-level coverage as a one-click developer experience.
+The target user includes independent developers, product teams, and security consultants. Developers should be able to run safe unauthenticated checks without first preparing test accounts. Deeper tests use scoped test accounts, source repositories, provider-specific read-only credentials, or isolated canary data. Do not market consultant-level coverage as a one-click scan.
 
 ## Review of the five reported weaknesses
 
@@ -73,7 +73,7 @@ This is a CLI wedge, not a web paste box. A hosted web checker would need secure
 
 ## Shipped phase map
 
-The codebase has twelve numbered phases. Their level of live coverage differs, so the number of a phase must not be read as a claim that every check runs against production.
+The codebase now has thirteen numbered phases. Their level of live coverage differs, so the number of a phase must not be read as a claim that every check runs against production.
 
 | Phase | Current capability | Evidence boundary |
 |---|---|---|
@@ -89,18 +89,82 @@ The codebase has twelve numbered phases. Their level of live coverage differs, s
 | 10. Auth and session | Offline source checks and optional bounded cookie/cache/rate-limit HTTP checks | TRACED for source; PROVEN for the response observed |
 | 11. Unified report | HTML/Markdown/JSON/SARIF output with evidence grades and severity rules | Derived from the evidence supplied by each phase |
 | 12. Fix, retest, and CI | Fix plan, before/after comparison, SARIF export, CI gate | Recommendations and diffs are derived from supplied reports; they do not independently prove a fix until retested |
+| 13. General web posture | Bounded HEAD and OPTIONS checks for security headers, CORS behavior, visible session-cookie flags, and server banners | PROVEN only for the exact response and path observed; output is a separate `.web.json` report and is not yet merged into the unified report |
 
-## Next priorities
+## Full application security coverage model
 
-1. Build an automated live catalog snapshot workflow with read-only credentials, capture provenance, and explicit production confirmation. Feed its table inventory into anonymous coverage reporting.
-2. Ship an official Realtime adapter and integration tests, while keeping credentials in environment variables and socket activity inside the scope guard.
-3. Improve quick-mode onboarding and documentation before adding new audit phases. A future hosted quick check needs a separate security design; it must not receive service-role credentials.
-4. Add server-action tracing that connects static source findings to route inventory and deployment metadata. Keep those results `TRACED` unless a safe, authorized live test can prove the deployed behavior.
+The product must assess the whole deployed application as several connected surfaces. A result in one surface must not imply that another surface passed.
+
+| Area | Existing code | Change or addition required | Evidence boundary |
+|---|---|---|---|
+| Website perimeter and HTTP posture | Recon records public page behavior. New `web` phase checks response security headers, CORS using a controlled untrusted Origin, visible session-cookie flags, and technology banners. | Merge `.web.json` into the unified report. Add certificate expiry/hostname checks, DNS security records, HTTP-to-HTTPS redirect checks, and route-specific cache checks. | Exact HEAD/OPTIONS responses are PROVEN. TLS/DNS checks need their own verified network collectors. |
+| Public asset and file exposure | Recon discovers routes, scripts, source maps, public resources, debug pages, git metadata, environment files, backups, package files, API docs, and directory listings. | Expand cloud build artifacts, framework-specific manifests, downloadable exports, stale deployment previews, and common backup formats. Add a coverage denominator where the source platform can enumerate it. | Only discovered and fetched paths are assessed. Unknown paths remain unknown. |
+| Frontend code and browser data | Recon scans bundles and maps. Secrets scans supplied repo/history. Auth scans token storage patterns in supplied bundles. | Add DOM sink/source tracing, unsafe postMessage handlers, permissive service-worker caches, IndexedDB/localStorage secret classification, source-to-sink XSS leads, and dependency attribution. | Static matches are TRACED/LEAD, not proof that a payload runs or data leaves the browser. |
+| Secrets and configuration | Provider-aware key patterns, JWT classification, file/history scan, public bundle discovery. | Add cloud and SaaS credential formats, generic entropy checks with context scoring, `.env.*` variants, CI logs/artifacts, container layers, Terraform state, and secret revocation/rotation workflow. | A detected string is a LEAD until provider validation or controlled usage proves it is active. Never validate by making a privileged call by default. |
+| Authentication and session | Cookie attributes, token-storage source checks, JWT validation patterns, middleware-only route handler warnings, basic bounded rate-limit probes. | Add OAuth/OIDC callback checks, MFA and recovery flows, session rotation/fixation, logout invalidation, refresh-token reuse, magic-link one-time use, login enumeration, and rate-limit scenarios using dedicated accounts. | Live flow tests require operator-supplied test accounts and explicit test workflows. Password-reset and token replay remain disabled until scoped. |
+| Authorization and tenant boundaries | Supabase GET isolation, canary-only mass assignment, SQL policy and catalog analysis. | Add a provider-neutral API adapter for BOLA/IDOR, BFLA, BOPLA, tenant isolation, role escalation, object export/download access, and field-level response filtering. | PROVEN only for declared test users, requests, objects, and fields. No arbitrary production writes. |
+| APIs and server-side routes | Recon identifies API paths, GraphQL paths, Next.js routes, and Server Action IDs. Supabase has narrow read-only POST allowlists. | Import OpenAPI/Swagger and GraphQL schemas; inventory Next.js route handlers, Server Actions, tRPC, webhooks, edge functions, and RPCs. Add per-route auth/method/content-type matrices and safe POST adapters. | A route name or source match is only TRACED. Live testing requires a route-specific safe request contract. |
+| Injection and input handling | Some static code analysis exists in auth and SQL modules. No general injection engine is shipped. | Add source review and staging-only canary tests for SQL/NoSQL injection, XSS, template injection, command injection, path traversal, CRLF/header injection, deserialization, XML/XXE, and GraphQL abuse. | Never spray destructive payloads at production. Prefer inert markers, timeouts, explicit route allowlists, and no external callbacks unless authorized. |
+| Uploads and downloads | Supabase Storage policy checks, object listing probes, and signed URL inspection. | Add provider adapters for S3, GCS, Azure Blob, Cloudflare R2, Firebase Storage, and application upload endpoints. Test MIME/type mismatch, size caps, auth on downloads, path handling, and signed URL expiry. | Use synthetic files and isolated test buckets. Do not upload malware or overwrite user files. |
+| Cloud and deployment | Some backend and platform fingerprints; SQL and source analysis. | Add read-only inventory for cloud IAM, public buckets, serverless function settings, container/Kubernetes configuration, Terraform/CloudFormation, preview deployments, and secret injection. | Read-only provider credentials must be least-privilege and explicitly scoped. Config files are TRACED, deployed state is separate evidence. |
+| Dependencies and software supply chain | Package manifest exposure detection and repository/history secret scanning. | Add lockfile inventory, OSV/advisory matching, abandoned or risky dependency signals, install-script review, GitHub Actions permission checks, artifact provenance, SBOM output, and CI policy gates. | A vulnerable dependency version is not proof of an exploitable path. Tie findings to reachable packages and runtime use where possible. |
+| Errors, privacy, and logging | Recon recognizes selected debug pages and stack traces. Evidence capture is redacted. | Add structured error response checks, PII/token leakage patterns, cache behavior for declared private pages, log source review, retention and access review, and audit-event completeness. | The scanner cannot inspect private logs without a separate approved integration. Redaction remains defense-in-depth, not a guarantee of zero sensitive content. |
+| Business logic and abuse | Basic rate-limit probes and canary mass-assignment checks. | Add operator-defined workflows for coupons, checkout, refunds, invites, role changes, exports, quotas, and duplicate submissions. Add controlled concurrency tests only in staging. | Business impact needs an explicit scenario and test account. Generic fuzzing cannot infer correct business rules. |
+| Realtime, webhooks, and integrations | Supabase Realtime adapter interface; some provider secret detection. | Ship provider-neutral adapters for WebSockets/SSE, webhook signature verification and replay protection, OAuth scopes, payment/email/storage integrations, and event authorization. | Adapter-dependent checks stay NOT TESTED until the adapter actually runs. |
+| AI-enabled features (optional) | No dedicated LLM audit module. | Add separate tests for prompt injection, RAG tenant isolation, secret leakage, unsafe tool permissions, output validation, and indirect prompt injection through documents. | Keep this separate from ordinary web findings. Use synthetic records and read-only tools. |
+| Reporting and remediation | Unified JSON/HTML/Markdown/SARIF report, evidence grades, fix and retest workflow. | Merge web posture and future modules into one coverage matrix. Add passed/failed/not-tested counts by control, route, role, and environment. | No module may claim global coverage from a sample of endpoints or tables. |
+
+## Implementation roadmap
+
+### P0 — done in this revision
+
+- Reposition the product as a web application exposure auditor. Supabase remains one backend adapter.
+- Add the `web` command with bounded HEAD and OPTIONS requests. It checks response headers, CORS reflection, visible session-cookie flags, and server banners.
+- Add regression tests for severity and CORS evidence. Wildcard CORS is informational; reflected untrusted origins with credentials are high severity; reflected origins without credentials are not reported as proven private-data leaks.
+- Document every module's live/static boundary and list what the current web phase does not test.
+
+### P1 — next release, highest value
+
+- Merge `recon`, `web`, `auth`, `secrets`, `storage`, `anon`, `isolate`, `mass-assignment`, and `internals` reports into one report schema. Make coverage and not-tested counts first-class.
+- Build a provider-neutral API inventory and request adapter model. Support OpenAPI imports and route/method matrices. Do not replay arbitrary POST handlers.
+- Add TLS certificate hostname/expiry checks and DNS posture checks as separate network modules.
+- Extend private-response cache checks to operator-declared authenticated paths with a dedicated test session.
+
+### P2 — access control and identity
+
+- Replace Supabase-only assumptions in isolation with a provider-neutral role and resource adapter.
+- Test BOLA/IDOR, BFLA, BOPLA, tenant boundary, and object export/download behavior with two or more dedicated users.
+- Add OAuth/OIDC, MFA, recovery, reset, logout, refresh-token, and session-rotation test flows.
+- Connect Next.js Server Action and route-handler source findings with deployed route inventory. Keep source-only results TRACED.
+
+### P3 — source, dependencies, and cloud posture
+
+- Add generic source-to-sink analysis for injection, SSRF, path traversal, unsafe deserialization, file handling, and browser DOM sinks.
+- Add lockfile/advisory scanning, GitHub Actions workflow review, container/IaC checks, SBOM, and dependency provenance.
+- Add least-privilege read-only adapters for object storage and cloud configuration providers.
+- Add webhook, Realtime, and third-party integration adapters.
+
+### P4 — controlled active testing
+
+- Add inert canary probes for injection, upload validation, SSRF indicators, and abuse limits. Require staging or a declared isolated test environment.
+- Add operator-authored business workflow scenarios and bounded concurrency tests.
+- Keep writes restricted to declared disposable test records. Never mutate arbitrary customer data.
+- Add an optional AI application module for prompt injection, RAG isolation, tool authorization, and output handling.
+
+## Standards used to shape the roadmap
+
+The coverage plan maps to the current OWASP Top 10:2025, OWASP Web Security Testing Guide, OWASP ASVS 5.0.0, and OWASP API Security Top 10:2023. These are reference frameworks, not proof that this product conforms to them. The project should track specific test IDs and requirements only after implementing and testing those controls.
+
+- OWASP Top 10:2025: https://owasp.org/Top10/2025/
+- OWASP Web Security Testing Guide: https://wstg.owasp.org/latest/
+- OWASP ASVS 5.0.0: https://asvs.owasp.org/
+- OWASP API Security Top 10:2023: https://api-security.owasp.org/editions/2023/en/0x11-t10/
 
 ## Claims the product must not make
 
-- Do not say that every deployed table was enumerated unless a live catalog inventory proves the denominator.
+- Do not say that every deployed table, API route, or cloud resource was enumerated unless an authoritative inventory proves the denominator.
 - Do not claim real business-table writes were demonstrated from a canary test.
-- Do not claim Server Actions, arbitrary POST handlers, or Realtime channels were live-tested unless their adapters/probes actually ran.
+- Do not claim Server Actions, arbitrary POST handlers, WebSockets, webhooks, injection vectors, or Realtime channels were live-tested unless their adapters/probes actually ran.
 - Do not call a repository migration snapshot production truth.
 - Do not label a manual catalog snapshot `PROVEN`.
+- Do not describe the tool as a complete penetration-testing product. It does not currently perform general-purpose injection fuzzing, full authenticated workflow testing, TLS cryptographic assessment, cloud IAM enumeration, or business-logic testing.
