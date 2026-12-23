@@ -64,7 +64,7 @@ const LimitsSchema = z.strictObject({
 const ContactSchema = z.strictObject({
   name: text,
   email,
-  phone: z.string().regex(/^\+[1-9]\d{6,14}$/, "E.164 phone number, for example +21620123456"),
+  phone: z.string().regex(/^\+[1-9]\d{6,14}$/, "E.164 phone number, for example +21620123456").optional(),
 });
 
 const ScopeSchema = z
@@ -76,6 +76,7 @@ const ScopeSchema = z
     targets: TargetsSchema,
     allowed_actions: z.array(z.enum(["read", "canary_write"])).min(1).max(2),
     canary_tables: z.array(tableName).max(20).default([]),
+    read_only_post_rpcs: z.array(z.string().regex(/^[a-z_][a-z0-9_]{0,62}$/i, "RPC name must be a plain identifier")).max(100).optional(),
     limits: LimitsSchema,
     emergency_contact: ContactSchema,
   })
@@ -135,6 +136,7 @@ const ScopeSchema = z
 
     if (new Set(s.allowed_actions).size !== s.allowed_actions.length) add(["allowed_actions"], "duplicate action");
     if (s.allowed_actions.includes("canary_write")) {
+      if (s.emergency_contact.phone === undefined) add(["emergency_contact", "phone"], "canary_write requires a real E.164 emergency phone number");
       if (s.canary_tables.length === 0) add(["canary_tables"], "canary_write requires at least one canary table");
       if (t.supabase_projects.length === 0) add(["targets", "supabase_projects"], "canary_write requires a Supabase project");
     }

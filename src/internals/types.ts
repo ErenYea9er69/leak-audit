@@ -69,6 +69,10 @@ export interface ViewEntry {
 export interface FunctionEntry {
   schema: string;
   name: string;
+  /** PostgreSQL volatility contract. Unknown is never eligible for a read-only POST probe. */
+  volatility?: "IMMUTABLE" | "STABLE" | "VOLATILE" | "UNKNOWN";
+  /** True only for SETOF/TABLE-returning functions, which can be capped with PostgREST limit. */
+  returnsRows?: boolean;
   securityDefiner: boolean;
   searchPathPinned: boolean;
   searchPath?: string;
@@ -125,6 +129,14 @@ export interface InternalsReport {
     sqlFiles: number;
     serverFiles: number;
     anonReportProvided: boolean;
+    liveCatalogProvided?: boolean;
+  };
+  catalogSnapshot?: {
+    capturedAt?: string;
+    database?: string;
+    serverVersion?: string;
+    transactionReadOnly?: boolean;
+    targetIndependentlyVerified: false;
   };
   summary: {
     totalFindings: number;

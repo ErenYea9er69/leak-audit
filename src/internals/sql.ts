@@ -154,6 +154,44 @@ function extractParenClause(stmt: string, keywordRe: RegExp): string | null {
 }
 
 const isTrueExpr = (expr: string): boolean => /^\s*(?:true|1\s*=\s*1)\s*$/i.test(expr) || /\bOR\s+(?:true|1\s*=\s*1)\b/i.test(expr);
+
+function rolesCover(guardRoles: readonly string[], targetRoles: readonly string[]): boolean {
+  const guard = new Set(guardRoles.map((r) => r.toLowerCase()));
+  const target = targetRoles.map((r) => r.toLowerCase());
+  if (guard.has("public")) return true;
+  if (target.includes("public")) return false;
+  return target.length > 0 && target.every((r) => guard.has(r));
+}
+
+function restrictiveExprFor(
+  policy: { command: string; roles: readonly string[]; usingExpr: string | null; withCheckExpr: string | null },
+  clause: "USING" | "WITH CHECK",
+): string | null {
+  if (clause === "USING") return policy.usingExpr;
+  // PostgreSQL reuses USING as WITH CHECK for ALL/UPDATE policies when WITH CHECK is omitted.
+  if (policy.withCheckExpr !== null) return policy.withCheckExpr;
+  return policy.command.toUpperCase() === "ALL" || policy.command.toUpperCase() === "UPDATE" ? policy.usingExpr : null;
+}
+
+function hasRestrictiveCover(
+  policies: readonly { command: string; permissive: boolean; roles: readonly string[]; usingExpr: string | null; withCheckExpr: string | null }[],
+  command: string,
+  targetRoles: readonly string[],
+  clause: "USING" | "WITH CHECK",
+): boolean {
+  const applicableCommands = command.toUpperCase() === "ALL"
+    ? clause === "USING" ? ["SELECT", "UPDATE", "DELETE"] : ["INSERT", "UPDATE"]
+    : [command.toUpperCase()];
+  return applicableCommands.every((requiredCommand) => policies.some((other) => {
+    if (other.permissive) return false;
+    const otherCommand = other.command.toUpperCase();
+    if (otherCommand !== "ALL" && otherCommand !== requiredCommand) return false;
+    if (!rolesCover(other.roles, targetRoles)) return false;
+    const expr = restrictiveExprFor(other, clause);
+    return expr !== null && !isTrueExpr(expr);
+  }));
+}
+
 const hasUserMetadata = (expr: string): boolean => /\buser_metadata\b/i.test(expr);
 const hasNullableAuthUid = (expr: string): boolean =>
   /\bauth\.uid\s*\(\s*\)\s*(?:!=|<>)/i.test(expr) && !/\bauth\.uid\s*\(\s*\)\s+IS\s+NOT\s+NULL\b/i.test(expr);
@@ -166,6 +204,7 @@ interface TableState {
   policies: {
     name: string;
     command: "SELECT" | "INSERT" | "UPDATE" | "DELETE" | "ALL";
+    permissive: boolean;
     roles: string[];
     explicitTo: boolean;
     usingExpr: string | null;
@@ -215,6 +254,23 @@ export function analyzeSqlFiles(files: readonly SqlFileInput[], opts?: { exposed
     for (const { text, startOffset } of splitStatements(cleaned)) {
       const line = lineOf(cleaned, startOffset);
 
+      // PL/pgSQL can create or change policies dynamically. Do not silently treat a DO/function
+      // block as a complete static policy inventory when its body contains policy DDL.
+      if (/^DO\b/i.test(text) && /\b(?:CREATE|ALTER|DROP)\s+POLICY\b/i.test(text)) {
+        addFinding({
+          category: "policy_logic",
+          severity: "medium",
+          code: "dynamic_policy_ddl",
+          title: "Policy DDL inside a DO block is not evaluated by the static SQL analyzer",
+          object: "(dynamic policy DDL)",
+          detail: `The DO block in ${file.name}:${line} contains CREATE, ALTER, or DROP POLICY text. The analyzer does not execute PL/pgSQL or resolve dynamic SQL; use a deployed catalog snapshot to inspect the resulting policy state.`,
+          file: file.name,
+          line,
+          remediation: "Capture the deployed pg_policies and pg_class catalog with LIVE_CATALOG_SQL; do not treat this repository-only result as complete.",
+        });
+        continue;
+      }
+
       // CREATE TABLE
       const createTable = new RegExp(`^CREATE\\s+(?:TEMP(?:ORARY)?\\s+|UNLOGGED\\s+)?TABLE\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?(${IDENT_TOKEN})\\b`, "i").exec(text);
       if (createTable !== null && !/^CREATE\s+TEMP/i.test(text)) {
@@ -244,6 +300,49 @@ export function analyzeSqlFiles(files: readonly SqlFileInput[], opts?: { exposed
         continue;
       }
 
+      // ALTER POLICY, including a role/USING/WITH CHECK change or a rename.
+      const alterPolicy = new RegExp(
+        `^ALTER\\s+POLICY\\s+(?:"([^"]+)"|([A-Za-z_][A-Za-z0-9_$]*))\\s+ON\\s+(${IDENT_TOKEN})([\\s\\S]*)$`,
+        "i",
+      ).exec(text);
+      if (alterPolicy !== null) {
+        const policyName = (alterPolicy[1] ?? alterPolicy[2]!).toLowerCase();
+        const t = ensureTable(alterPolicy[3]!, file.name);
+        const existing = t.policies.find((p) => p.name.toLowerCase() === policyName);
+        const tail = alterPolicy[4] ?? "";
+        const rename = /\bRENAME\s+TO\s+(?:"([^"]+)"|([A-Za-z_][A-Za-z0-9_$]*))/i.exec(tail);
+        if (existing === undefined) {
+          addFinding({
+            category: "policy_logic",
+            severity: "medium",
+            code: "policy_alter_unresolved",
+            title: "ALTER POLICY references a policy not defined in the supplied SQL inputs",
+            object: `${t.schema}.${t.table} policy "${policyName}"`,
+            detail: `The analyzer cannot reconstruct the final policy because ${file.name}:${line} alters a policy whose CREATE POLICY statement is outside the supplied files or hidden in dynamic SQL.`,
+            file: file.name,
+            line,
+            remediation: "Include the migration that creates the policy or supply a deployed catalog snapshot.",
+          });
+        } else if (rename !== null) {
+          existing.name = rename[1] ?? rename[2]!;
+          existing.file = file.name;
+          existing.line = line;
+        } else {
+          const toMatch = /\bTO\s+([A-Za-z0-9_.,\s"]+)(?=\s+(?:USING|WITH\s+CHECK)\b|$)/i.exec(tail);
+          if (toMatch !== null) {
+            existing.explicitTo = true;
+            existing.roles = toMatch[1]!.split(",").map((r) => unquoteIdent(r));
+          }
+          const usingExpr = extractParenClause(tail, /\bUSING\b/i);
+          const withCheckExpr = extractParenClause(tail, /\bWITH\s+CHECK\b/i);
+          if (usingExpr !== null) existing.usingExpr = usingExpr;
+          if (withCheckExpr !== null) existing.withCheckExpr = withCheckExpr;
+          existing.file = file.name;
+          existing.line = line;
+        }
+        continue;
+      }
+
       // CREATE POLICY
       const createPolicy = new RegExp(
         `^CREATE\\s+POLICY\\s+(?:"([^"]+)"|([A-Za-z_][A-Za-z0-9_$]*))\\s+ON\\s+(${IDENT_TOKEN})`,
@@ -254,84 +353,14 @@ export function analyzeSqlFiles(files: readonly SqlFileInput[], opts?: { exposed
         const t = ensureTable(createPolicy[3]!, file.name);
         const forMatch = /\bFOR\s+(SELECT|INSERT|UPDATE|DELETE|ALL)\b/i.exec(text);
         const command = (forMatch?.[1]?.toUpperCase() ?? "ALL") as TableState["policies"][number]["command"];
+        const permissive = !/\bAS\s+RESTRICTIVE\b/i.test(text);
         const toMatch = /\bTO\s+([A-Za-z0-9_.,\s"]+)(?=\s+(?:USING|WITH\s+CHECK)\b|$)/i.exec(text);
         const explicitTo = toMatch !== null;
         const roles = toMatch !== null ? toMatch[1]!.split(",").map((r) => unquoteIdent(r)) : ["public"];
         const usingExpr = extractParenClause(text, /\bUSING\b/i);
         const withCheckExpr = extractParenClause(text, /\bWITH\s+CHECK\b/i);
-        t.policies.push({ name: policyName, command, roles, explicitTo, usingExpr, withCheckExpr, file: file.name, line });
+        t.policies.push({ name: policyName, command, permissive, roles, explicitTo, usingExpr, withCheckExpr, file: file.name, line });
 
-        const object = `${t.schema}.${t.table} policy "${policyName}"`;
-        if (roles.includes("public")) {
-          addFinding({
-            category: "policy_logic",
-            severity: "medium",
-            code: "policy_to_public",
-            title: "RLS policy applies TO public (includes unauthenticated anon role)",
-            object,
-            detail: explicitTo
-              ? `Policy "${policyName}" explicitly targets TO public.`
-              : `Policy "${policyName}" omits TO <role>, so PostgreSQL defaults it to TO public.`,
-            file: file.name,
-            line,
-            remediation: "Scope the policy explicitly with TO authenticated unless anonymous access is intentional.",
-          });
-        }
-        if ((command === "UPDATE" || command === "INSERT" || command === "ALL") && withCheckExpr === null) {
-          addFinding({
-            category: "policy_logic",
-            severity: command === "INSERT" ? "high" : "medium",
-            code: "policy_missing_with_check",
-            title: `RLS ${command} policy lacks WITH CHECK clause`,
-            object,
-            detail: `Policy "${policyName}" for ${command} has no WITH CHECK expression to validate newly written rows.`,
-            file: file.name,
-            line,
-            remediation: "Add an explicit WITH CHECK (...) clause matching ownership/tenant constraints.",
-          });
-        }
-        for (const [label, expr] of [["USING", usingExpr], ["WITH CHECK", withCheckExpr]] as const) {
-          if (expr === null) continue;
-          if (isTrueExpr(expr)) {
-            addFinding({
-              category: "policy_logic",
-              severity: "high",
-              code: "policy_always_true",
-              title: `RLS policy ${label} clause is unconditionally true`,
-              object,
-              detail: `${label} (${expr}) allows unrestricted access for targeted roles (${roles.join(", ")}).`,
-              file: file.name,
-              line,
-              remediation: "Replace the unconditional predicate with an auth.uid() or tenant ownership check.",
-            });
-          }
-          if (hasUserMetadata(expr)) {
-            addFinding({
-              category: "policy_logic",
-              severity: "critical",
-              code: "policy_user_metadata",
-              title: "RLS policy trusts user-editable user_metadata claim",
-              object,
-              detail: `${label} references user_metadata, which authenticated users can modify on themselves.`,
-              file: file.name,
-              line,
-              remediation: "Use app_metadata or a server-managed roles table instead of user_metadata.",
-            });
-          }
-          if (hasNullableAuthUid(expr)) {
-            addFinding({
-              category: "policy_logic",
-              severity: "medium",
-              code: "policy_nullable_auth_uid",
-              title: "RLS policy compares auth.uid() with inequality without NULL guard",
-              object,
-              detail: `${label} uses auth.uid() != / <> without checking auth.uid() IS NOT NULL.`,
-              file: file.name,
-              line,
-              remediation: "Guard with auth.uid() IS NOT NULL or use IS DISTINCT FROM / equality checks.",
-            });
-          }
-        }
         continue;
       }
 
@@ -380,18 +409,40 @@ export function analyzeSqlFiles(files: readonly SqlFileInput[], opts?: { exposed
       // CREATE FUNCTION
       const createFn = new RegExp(`^CREATE\\s+(?:OR\\s+REPLACE\\s+)?FUNCTION\\s+(${IDENT_TOKEN})\\s*\\(`, "i").exec(text);
       if (createFn !== null) {
+        if (/\bEXECUTE\b/i.test(text) && /\b(?:CREATE|ALTER|DROP)\s+POLICY\b/i.test(text)) {
+          addFinding({
+            category: "policy_logic",
+            severity: "medium",
+            code: "dynamic_policy_ddl",
+            title: "Dynamic policy DDL inside a function is not evaluated by the static SQL analyzer",
+            object: createFn[1]!,
+            detail: `The function in ${file.name}:${line} combines EXECUTE with policy DDL text. The analyzer does not execute PL/pgSQL or resolve dynamic SQL; use a deployed catalog snapshot to inspect the resulting policy state.`,
+            file: file.name,
+            line,
+            remediation: "Capture the deployed pg_policies and pg_class catalog with LIVE_CATALOG_SQL; do not treat this repository-only result as complete.",
+          });
+        }
         const { schema, name } = splitQualified(createFn[1]!);
         const securityDefiner = /\bSECURITY\s+DEFINER\b/i.test(text);
         const spMatch = /\bSET\s+search_path\s*(?:=|TO)\s*([^;\n]+?)(?=\s+(?:AS|SECURITY|LANGUAGE|IMMUTABLE|STABLE|VOLATILE|PARALLEL|COST|ROWS)\b|\s*$)/i.exec(text);
         const searchPath = spMatch?.[1]?.trim();
-        functions.set(`${schema}.${name}`, {
+        // Ignore function body text when reading declaration attributes. PostgreSQL defaults functions to VOLATILE.
+        const declaration = text.replace(/(\$[A-Za-z_0-9]*\$)[\s\S]*?\1/g, " ").replace(/'(?:''|[^'])*'/g, " ");
+        const volatilityMatch = /\b(IMMUTABLE|STABLE|VOLATILE)\b/i.exec(declaration);
+        const volatility = (volatilityMatch?.[1]?.toUpperCase() ?? "VOLATILE") as FunctionEntry["volatility"];
+        const returnsRows = /\bRETURNS\s+(?:SETOF\b|TABLE\s*\()/i.test(declaration);
+        const functionKey = `${schema}.${name}`;
+        const previous = functions.get(functionKey);
+        functions.set(functionKey, {
           schema,
           name,
-          securityDefiner,
-          searchPathPinned: searchPath !== undefined && searchPath !== "",
-          ...(searchPath !== undefined ? { searchPath } : {}),
-          grantedTo: [],
-          revokedFrom: [],
+          volatility: previous?.volatility === undefined ? volatility : previous.volatility === volatility ? volatility : "VOLATILE",
+          returnsRows: previous === undefined ? returnsRows : previous.returnsRows === true && returnsRows,
+          securityDefiner: securityDefiner || previous?.securityDefiner === true,
+          searchPathPinned: searchPath !== undefined && searchPath !== "" || previous?.searchPathPinned === true,
+          ...(searchPath !== undefined ? { searchPath } : previous?.searchPath !== undefined ? { searchPath: previous.searchPath } : {}),
+          grantedTo: previous?.grantedTo ?? [],
+          revokedFrom: previous?.revokedFrom ?? [],
           file: file.name,
           line,
         });
@@ -518,6 +569,97 @@ export function analyzeSqlFiles(files: readonly SqlFileInput[], opts?: { exposed
           const revokesRead = privs.includes("ALL") || privs.includes("ALL PRIVILEGES") || privs.includes("SELECT");
           if (v !== undefined && revokesRead && (targets.includes("anon") || targets.includes("public"))) v.revokedFromPublicApi = true;
         }
+      }
+    }
+  }
+
+  // Evaluate unconditional predicates only after every file has been parsed. A matching
+  // RESTRICTIVE policy may appear later in the migration order, so evaluating inline
+  // would create order-dependent false positives.
+  for (const t of tables.values()) {
+    for (const policy of t.policies) {
+      const object = `${t.schema}.${t.table} policy "${policy.name}"`;
+      if (policy.roles.includes("public")) {
+        addFinding({
+          category: "policy_logic",
+          severity: "medium",
+          code: "policy_to_public",
+          title: "RLS policy applies TO public (includes unauthenticated anon role)",
+          object,
+          detail: policy.explicitTo
+            ? `Policy "${policy.name}" explicitly targets TO public.`
+            : `Policy "${policy.name}" omits TO <role>, so PostgreSQL defaults it to TO public.`,
+          file: policy.file,
+          line: policy.line,
+          remediation: "Scope the policy explicitly with TO authenticated unless anonymous access is intentional.",
+        });
+      }
+      const effectiveWithCheck = restrictiveExprFor(policy, "WITH CHECK");
+      if ((policy.command === "UPDATE" || policy.command === "INSERT" || policy.command === "ALL") && effectiveWithCheck === null) {
+        addFinding({
+          category: "policy_logic",
+          severity: policy.command === "INSERT" ? "high" : "medium",
+          code: "policy_missing_with_check",
+          title: `RLS ${policy.command} policy lacks WITH CHECK clause`,
+          object,
+          detail: `Policy "${policy.name}" for ${policy.command} has no effective WITH CHECK expression to validate newly written rows.`,
+          file: policy.file,
+          line: policy.line,
+          remediation: "Add an explicit WITH CHECK (...) clause matching ownership/tenant constraints.",
+        });
+      }
+      for (const [label, expr] of [["USING", policy.usingExpr], ["WITH CHECK", policy.withCheckExpr]] as const) {
+        if (expr === null) continue;
+        if (hasUserMetadata(expr)) {
+          addFinding({
+            category: "policy_logic",
+            severity: "critical",
+            code: "policy_user_metadata",
+            title: "RLS policy trusts user-editable user_metadata claim",
+            object,
+            detail: `${label} references user_metadata, which authenticated users can modify on themselves.`,
+            file: policy.file,
+            line: policy.line,
+            remediation: "Use app_metadata or a server-managed roles table instead of user_metadata.",
+          });
+        }
+        if (hasNullableAuthUid(expr)) {
+          addFinding({
+            category: "policy_logic",
+            severity: "medium",
+            code: "policy_nullable_auth_uid",
+            title: "RLS policy compares auth.uid() with inequality without NULL guard",
+            object,
+            detail: `${label} uses auth.uid() != / <> without checking auth.uid() IS NOT NULL.`,
+            file: policy.file,
+            line: policy.line,
+            remediation: "Guard with auth.uid() IS NOT NULL or use IS DISTINCT FROM / equality checks.",
+          });
+        }
+      }
+      if (!policy.permissive) continue;
+      for (const [label, expr] of [["USING", restrictiveExprFor(policy, "USING")], ["WITH CHECK", restrictiveExprFor(policy, "WITH CHECK")]] as const) {
+        if (expr === null || !isTrueExpr(expr)) continue;
+        const mitigated = hasRestrictiveCover(t.policies, policy.command, policy.roles, label);
+        addFinding({
+          category: "policy_logic",
+          severity: mitigated ? "low" : "high",
+          code: label === "USING" ? "policy_always_true" : "policy_always_true_check",
+          title: mitigated
+            ? `RLS policy ${label} clause is true (mitigated by RESTRICTIVE policy)`
+            : `RLS policy ${label} clause is unconditionally true`,
+          object,
+          detail: mitigated
+            ? `${label} (${expr}) is ANDed with a non-trivial RESTRICTIVE ${label} predicate that covers the same command and targeted roles on ${t.schema}.${t.table}.`
+            : `${label} (${expr}) allows unrestricted ${label === "USING" ? "row visibility" : "new-row validation"} for targeted roles (${policy.roles.join(", ")}).`,
+          file: policy.file,
+          line: policy.line,
+          remediation: mitigated
+            ? `Confirm the RESTRICTIVE ${label} predicate enforces ownership/tenant isolation.`
+            : label === "USING"
+              ? "Replace the unconditional predicate with an auth.uid() or tenant ownership check."
+              : "Replace the unconditional check with an auth.uid() or tenant ownership predicate.",
+        });
       }
     }
   }

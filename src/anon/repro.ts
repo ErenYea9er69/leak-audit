@@ -11,7 +11,10 @@ export type KeyMode = "none" | "apikey" | "apikey+bearer";
 export interface RequestSpec {
   url: string;
   keyMode: KeyMode;
-  /** Headers other than the key: Prefer, Accept-Profile. */
+  method?: "GET" | "POST";
+  /** JSON request body for the tightly allowlisted read-only POST endpoints. */
+  body?: string;
+  /** Headers other than the key: Prefer, Accept-Profile, Content-Profile, Content-Type. */
   extra: Readonly<Record<string, string>>;
   /** Env var name for the apikey header in curl output. Defaults to ANON_KEY. */
   keyVar?: string;
@@ -43,11 +46,20 @@ export function shellQuote(s: string): string {
 export function curlFor(spec: RequestSpec): string {
   const keyVar = spec.keyVar ?? KEY_VAR;
   const bearerVar = spec.bearerVar ?? keyVar;
+  const method = spec.method ?? "GET";
   const lines = [`curl -sS -i ${shellQuote(spec.url)}`];
+  if (method !== "GET") lines.push(`-X ${method}`);
   if (spec.keyMode !== "none") lines.push(`-H "apikey: $${keyVar}"`);
   if (spec.keyMode === "apikey+bearer") lines.push(`-H "Authorization: Bearer $${bearerVar}"`);
   else if (spec.bearerVar !== undefined) lines.push(`-H "Authorization: Bearer $${spec.bearerVar}"`);
-  for (const [k, v] of Object.entries(spec.extra)) lines.push(`-H ${shellQuote(`${k}: ${v}`)}`);
+  for (const [k, v] of Object.entries(spec.extra)) {
+    if (spec.body !== undefined && k.toLowerCase() === "content-type") continue;
+    lines.push(`-H ${shellQuote(`${k}: ${v}`)}`);
+  }
+  if (spec.body !== undefined) {
+    lines.push(`-H 'content-type: application/json'`);
+    lines.push(`--data ${shellQuote(spec.body)}`);
+  }
   return lines.join(" \\\n  ");
 }
 

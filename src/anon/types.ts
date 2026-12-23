@@ -111,6 +111,9 @@ export interface Reproduction {
 
 export interface ResourceResult {
   kind: ResourceKind;
+  /** HTTP method and API surface used when more than one transport can test the same resource. */
+  method?: "GET" | "POST";
+  transport?: "postgrest" | "graphql" | "application_route";
   name: string;
   schema?: string;
   /** Project ref for Supabase resources, origin for app routes. */
@@ -120,7 +123,7 @@ export interface ResourceResult {
   /** Error code from the server (PostgREST / PostgreSQL), when the answer carried one. Never a message. */
   code?: string;
   httpStatus: number | null;
-  /** Rows (or items) in the answer. The request asks for at most 3. */
+  /** Rows (or items) in the first HTTP response. Table sensitivity may use a second bounded sample request. */
   returned: number | null;
   count?: CountEstimate;
   /** Column names seen in the answer. */
@@ -182,5 +185,21 @@ export interface AnonReport {
     highestLevel: SensitivityLevel;
   };
   projects: ProjectReport[];
+  /** Explicit discovery coverage so the report never implies a complete schema scan when only code/hints/guesses were probed. */
+  discoveryCoverage?: {
+    fromCode: number;
+    fromExtraFlag: number;
+    fromServerHints: number;
+    fromGuesses: number;
+    /** Unique known table names from code and --table, not guessed names. */
+    discoveredTables: number;
+    /** Known table names that received at least one bounded probe. */
+    testedDiscoveredTables: number;
+    /** Known table names that were planned but never reached. */
+    unreachedDiscoveredTables: number;
+    /** 0-100, or null when no tables were discovered. */
+    discoveredCoveragePercent: number | null;
+    note: string;
+  };
   notTested: string[];
 }

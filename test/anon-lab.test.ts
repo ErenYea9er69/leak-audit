@@ -70,7 +70,9 @@ describe("Stranger Test against the lab project", { skip: opened.skip }, () => {
         assert.equal(t.outcome, "empty", label);
       } else {
         assert.equal(t.verdict, "READABLE", label);
-        assert.equal(t.returned, Math.min(3, o.count), label);
+        assert.equal(t.returned, 1, `${label}: the first discovery response is deliberately limited to one row`);
+        assert.ok((t.sensitivity?.rowsLooked ?? 0) <= 3, `${label}: sensitivity sample must stay within three rows`);
+        assert.ok((t.sensitivity?.rowsLooked ?? 0) >= 1, `${label}: a readable table must contribute at least one sample row`);
         assert.equal(t.count?.value, o.count, `${label}: counted ${t.count?.value}, the database has ${o.count}`);
         assert.equal(t.count?.basis, "header", label);
       }

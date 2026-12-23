@@ -129,6 +129,9 @@ export function buildAuditReport(opts: ReportOptions): AuditReport {
         });
       }
     }
+    if (opts.anon.discoveryCoverage !== undefined) {
+      notTested.push(opts.anon.discoveryCoverage.note);
+    }
     notTested.push(...opts.anon.notTested);
   }
 
@@ -172,7 +175,7 @@ export function buildAuditReport(opts: ReportOptions): AuditReport {
       const scored = scoreSeverity({ dataSensitivity: "high", exposure: "cross_account", authRequired: "user", grade: "PROVEN", floor: "high" });
       push({
         phase: "mass_assignment",
-        title: `Mass assignment on ${r.name}: ${persisted.join(", ")} persisted`,
+        title: `Canary mass-assignment mechanism confirmed on ${r.name}: ${persisted.join(", ")} persisted`,
         object: r.target,
         grade: "PROVEN",
         severity: scored.severity,
@@ -180,7 +183,7 @@ export function buildAuditReport(opts: ReportOptions): AuditReport {
         authRequired: r.actorRole === "anon" ? "none" : "user",
         exposure: "cross_account",
         dataSensitivity: "high",
-        impact: `Client payload modified restricted fields (${persisted.join(", ")}) on the stored record.`,
+        impact: `Verified on declared canary table only: client payload modified restricted fields (${persisted.join(", ")}). Real-table write exposure is TRACED via policy/grant analysis (not actively mutated).`,
         correlationIds: r.correlationIds,
         remediation: "Restrict writable columns via allowlisted DTOs, column-level GRANTs, or DB triggers.",
       });
@@ -367,8 +370,10 @@ export function buildAuditReport(opts: ReportOptions): AuditReport {
       exposedSecrets,
       businessImpact:
         strangerCanRead + crossAccountLeaks + exposedSecrets > 0
-          ? "Unauthorized users or anonymous visitors can access sensitive data or privileged credentials, creating breach, privacy, and compliance risk."
-          : "Limited exposure observed within the tested scope; address remaining configuration gaps and review out-of-scope items.",
+          ? "Unauthorized users or anonymous visitors can read sensitive data or obtain privileged credentials, creating breach, privacy, and compliance risk. Note: write exposure is proven on declared canary_* tables only; real-table write risk is TRACED via SQL/policy review."
+          : massAssignmentVulns > 0
+            ? "The mass-assignment write mechanism was proven on a declared canary_* table. Review real-table write policies/grants (TRACED) and out-of-scope items."
+            : "Limited exposure observed within the tested scope; address remaining configuration gaps and review out-of-scope items.",
       topFindings: findings.slice(0, 5).map((f) => ({ id: f.id, severity: f.severity, grade: f.grade, title: f.title, object: f.object })),
     },
     counts: {

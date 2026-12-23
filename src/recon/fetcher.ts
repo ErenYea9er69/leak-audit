@@ -53,8 +53,18 @@ export interface GetOptions {
   headers?: Record<string, string>;
 }
 
+export interface RequestOptions {
+  method: "GET" | "HEAD" | "POST";
+  /** JSON only for the explicitly guard-approved read-only POST endpoints. */
+  body?: string;
+  headers?: Record<string, string>;
+  /** Redirects to follow, each checked against the scope. Default 0. */
+  follow?: number;
+}
+
 export interface Fetcher {
   get(url: string, step: string, opts?: GetOptions): Promise<Outcome>;
+  request(url: string, step: string, opts: RequestOptions): Promise<Outcome>;
   reach(url: string): LiveReach;
   /** Requests recon has attempted so far (every attempt counts, including failures). */
   readonly spent: number;
@@ -127,8 +137,11 @@ export function createFetcher(opts: FetcherOptions): Fetcher {
       return skipped;
     },
     async get(url, step, o = {}) {
+      return this.request(url, step, { method: o.method ?? "GET", ...(o.headers !== undefined ? { headers: o.headers } : {}), ...(o.follow !== undefined ? { follow: o.follow } : {}) });
+    },
+    async request(url, step, o) {
       const follow = o.follow ?? 0;
-      const method = o.method ?? "GET";
+      const method = o.method;
       const hops: string[] = [];
       let current = url;
       for (let hop = 0; hop <= follow; hop++) {
@@ -138,7 +151,12 @@ export function createFetcher(opts: FetcherOptions): Fetcher {
         spent++;
         let res;
         try {
-          res = (await recorder.request({ method, url: current, ...(o.headers !== undefined ? { headers: o.headers } : {}) }, { correlationId: hop === 0 ? step : `${step}.r${hop}` })).response;
+          res = (await recorder.request({
+            method,
+            url: current,
+            ...(o.headers !== undefined ? { headers: o.headers } : {}),
+            ...(o.body !== undefined ? { body: o.body } : {}),
+          }, { correlationId: hop === 0 ? step : `${step}.r${hop}` })).response;
         } catch (e) {
           if (e instanceof BudgetExceededError || e instanceof KillSwitchError || e instanceof WindowExpiredError || e instanceof WindowNotOpenError || e instanceof LedgerWriteError || e instanceof LedgerCorruptError) throw abortOf(e);
           if (e instanceof RedactionError) return skip(current, "unrecordable", step, e.code);

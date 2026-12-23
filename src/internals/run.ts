@@ -3,6 +3,7 @@ import { RedactionError } from "../errors.js";
 import type { Redactor } from "../redact.js";
 import { VERSION } from "../version.js";
 import { parseAdvisorOutput } from "./advisor.js";
+import { analyzeLiveCatalog, type LiveCatalogSnapshot } from "./catalog.js";
 import { auditSecretKeyPaths } from "./secret-paths.js";
 import { analyzeSqlFiles } from "./sql.js";
 import type {
@@ -23,6 +24,7 @@ export interface InternalsOptions {
   serverFiles?: readonly SourceFileInput[];
   anonReport?: AnonReport;
   exposedSchemas?: readonly string[];
+  liveCatalog?: LiveCatalogSnapshot;
   now?: () => number;
 }
 
@@ -113,12 +115,32 @@ export function runInternals(opts: InternalsOptions): InternalsReport {
   if (sqlFiles.length > 0) findings.push(...sql.findings);
   else notTested.push("No SQL migration or schema dump files were supplied; RLS/view/function/grant analysis was skipped.");
 
+  let effectiveRls = sql.rlsCoverage;
+  let effectiveViews = sql.views;
+  let effectiveFunctions = sql.functions;
+  if (opts.liveCatalog !== undefined) {
+    const cat = analyzeLiveCatalog(opts.liveCatalog, opts.exposedSchemas ?? ["public"]);
+    findings.push(...cat.findings);
+    effectiveRls = [...effectiveRls, ...cat.rlsCoverage];
+    effectiveViews = [...effectiveViews, ...cat.views];
+    effectiveFunctions = [...effectiveFunctions, ...cat.functions];
+    if (opts.liveCatalog.capturedAt === undefined || opts.liveCatalog.database === undefined || opts.liveCatalog.serverVersion === undefined) {
+      notTested.push("The supplied live catalog snapshot lacks one or more capture metadata fields (capturedAt, database, serverVersion); its source and freshness cannot be checked from the file.");
+    }
+    if (opts.liveCatalog.transactionReadOnly !== true) {
+      notTested.push("The supplied catalog snapshot does not confirm transaction_read_only=on. The catalog SQL is read-only, but the snapshot does not record a verified read-only transaction setting.");
+    }
+    notTested.push("The live catalog is an operator-supplied point-in-time snapshot. Its database metadata is recorded, but the tool does not independently verify that the connection targeted the intended Supabase project.");
+  } else {
+    notTested.push("No live pg_* catalog snapshot (--catalog) supplied; deployed DB drift vs repo SQL is unverified.");
+  }
+
   const serverFiles = opts.serverFiles ?? [];
   const secrets = serverFiles.length > 0 ? auditSecretKeyPaths(serverFiles) : { entries: [], findings: [] };
   if (serverFiles.length > 0) findings.push(...secrets.findings);
   else notTested.push("No server or Edge Function source files were supplied; service_role path audit was skipped.");
 
-  const anonCrossRef = crossReferenceAnon(opts.anonReport, sql.rlsCoverage);
+  const anonCrossRef = crossReferenceAnon(opts.anonReport, effectiveRls);
 
   const bySeverity: Record<InternalsSeverity, number> = { critical: 0, high: 0, medium: 0, low: 0, info: 0 };
   const byCategory: Record<InternalsCategory, number> = {
@@ -145,22 +167,32 @@ export function runInternals(opts: InternalsOptions): InternalsReport {
       sqlFiles: sqlFiles.length,
       serverFiles: serverFiles.length,
       anonReportProvided: opts.anonReport !== undefined,
+      liveCatalogProvided: opts.liveCatalog !== undefined,
     },
+    ...(opts.liveCatalog !== undefined ? {
+      catalogSnapshot: {
+        ...(opts.liveCatalog.capturedAt !== undefined ? { capturedAt: opts.liveCatalog.capturedAt } : {}),
+        ...(opts.liveCatalog.database !== undefined ? { database: opts.liveCatalog.database } : {}),
+        ...(opts.liveCatalog.serverVersion !== undefined ? { serverVersion: opts.liveCatalog.serverVersion } : {}),
+        ...(opts.liveCatalog.transactionReadOnly !== undefined ? { transactionReadOnly: opts.liveCatalog.transactionReadOnly } : {}),
+        targetIndependentlyVerified: false as const,
+      },
+    } : {}),
     summary: {
       totalFindings: findings.length,
       bySeverity,
       byCategory,
-      tablesScanned: sql.rlsCoverage.length,
-      tablesWithoutRls: sql.rlsCoverage.filter((t) => !t.rlsEnabled).length,
-      tablesMissingPolicies: sql.rlsCoverage.filter((t) => t.rlsEnabled && t.missingOperations.length > 0).length,
-      viewsMissingSecurityInvoker: sql.views.filter((v) => !v.materialized && !v.securityInvoker && !v.revokedFromPublicApi).length,
-      exposedMaterializedViews: sql.views.filter((v) => v.materialized && !v.revokedFromPublicApi).length,
-      definerFunctionsUnpinned: sql.functions.filter((f) => f.securityDefiner && !f.searchPathPinned).length,
+      tablesScanned: effectiveRls.length,
+      tablesWithoutRls: effectiveRls.filter((t) => !t.rlsEnabled).length,
+      tablesMissingPolicies: effectiveRls.filter((t) => t.rlsEnabled && t.missingOperations.length > 0).length,
+      viewsMissingSecurityInvoker: effectiveViews.filter((v) => !v.materialized && !v.securityInvoker && !v.revokedFromPublicApi).length,
+      exposedMaterializedViews: effectiveViews.filter((v) => v.materialized && !v.revokedFromPublicApi).length,
+      definerFunctionsUnpinned: effectiveFunctions.filter((f) => f.securityDefiner && !f.searchPathPinned).length,
       uncheckedSecretKeyPaths: secrets.entries.filter((e) => !e.hasAuthzCheck || e.kind === "sb_secret_literal").length,
     },
-    rlsCoverage: sql.rlsCoverage,
-    views: sql.views,
-    functions: sql.functions,
+    rlsCoverage: effectiveRls,
+    views: effectiveViews,
+    functions: effectiveFunctions,
     grants: sql.grants,
     secretKeyPaths: secrets.entries,
     anonCrossRef,
@@ -174,7 +206,7 @@ export function runInternals(opts: InternalsOptions): InternalsReport {
 export function summarizeInternals(r: InternalsReport): string {
   const lines = [
     `internals         ${r.summary.totalFindings} finding(s): critical:${r.summary.bySeverity.critical} high:${r.summary.bySeverity.high} medium:${r.summary.bySeverity.medium} low:${r.summary.bySeverity.low}`,
-    `inputs            advisor:${r.inputs.advisorLints} sql:${r.inputs.sqlFiles} server:${r.inputs.serverFiles}`,
+    `inputs            advisor:${r.inputs.advisorLints} sql:${r.inputs.sqlFiles} server:${r.inputs.serverFiles} live_catalog:${r.inputs.liveCatalogProvided === true ? "yes" : "no"}`,
     `coverage          tables:${r.summary.tablesScanned} (rls off:${r.summary.tablesWithoutRls}, missing ops:${r.summary.tablesMissingPolicies}) views_no_invoker:${r.summary.viewsMissingSecurityInvoker} matviews:${r.summary.exposedMaterializedViews} definer_unpinned:${r.summary.definerFunctionsUnpinned} unchecked_secret_paths:${r.summary.uncheckedSecretKeyPaths}`,
   ];
   for (const f of r.findings.slice(0, 20)) {

@@ -3,6 +3,7 @@ import { join, resolve } from "node:path";
 import type { AnonReport } from "../anon/types.js";
 import { ExitCode, UsageError } from "../errors.js";
 import { createRedactor } from "../redact.js";
+import type { LiveCatalogSnapshot } from "./catalog.js";
 import { runInternals, summarizeInternals } from "./run.js";
 import type { InternalsReport, SourceFileInput, SqlFileInput } from "./types.js";
 
@@ -11,11 +12,12 @@ const MAX_FILE_BYTES = 16 * 1024 * 1024;
 const MAX_FILES = 500;
 
 export const INTERNALS_USAGE = `  stranger-test internals <scope.json> [--advisor <file>] [--sql <file-or-dir>]... [--server <file-or-dir>]...
-                                       [--anon-report <file>] [--out <file>]`;
+                                       [--catalog <live-pg-catalog.json>] [--schema <name>] [--anon-report <file>] [--out <file>]`;
 
-export const INTERNALS_DESCRIPTION = `internals Phase 7 Supabase internals audit (offline/repo): ingests Security Advisor JSON (0007/0010/0013),
-          audits SQL migrations for RLS coverage, policy logic, view bypasses, SECURITY DEFINER functions, and grants,
-          and scans server/Edge Function code for unchecked service_role / sb_secret_ paths.`;
+export const INTERNALS_DESCRIPTION = `internals Phase 7 Supabase internals audit: ingests Security Advisor JSON (0007/0010/0013), audits repository SQL and
+          server/Edge Function code, and accepts a deployed PostgreSQL catalog snapshot via --catalog. Generate that JSON by
+          running LIVE_CATALOG_SQL from src/internals/catalog.ts inside a READ ONLY transaction against the deployed database.
+          The snapshot is manually supplied and remains TRACED evidence; without it, production drift cannot be ruled out.`;
 
 function collectFiles(targetPath: string, exts: RegExp, label: string): { name: string; content: string }[] {
   const full = resolve(targetPath);
@@ -83,6 +85,7 @@ export async function internalsCommand(
   const sqlPaths: string[] = [];
   const serverPaths: string[] = [];
   const exposedSchemas: string[] = [];
+  let catalogPath: string | undefined;
   let anonReportPath: string | undefined;
   let outPath = `${resolve(scopePath)}.internals.json`;
 
@@ -100,6 +103,10 @@ export async function internalsCommand(
       const v = args[++i];
       if (v === undefined || v === "") throw new UsageError("--server needs a file or directory");
       serverPaths.push(v);
+    } else if (f === "--catalog") {
+      const v = args[++i];
+      if (v === undefined || v === "") throw new UsageError("--catalog needs a JSON file");
+      catalogPath = v;
     } else if (f === "--schema") {
       const v = args[++i];
       if (v === undefined || !/^[a-z_][a-z0-9_]{0,62}$/i.test(v)) throw new UsageError("--schema needs a valid schema name");
@@ -121,12 +128,14 @@ export async function internalsCommand(
   const anonReport = anonReportPath === undefined ? undefined : readJson<AnonReport>(anonReportPath, "Phase 4 report");
   const redactor = createRedactor({ extraTerms: [...ownerTerms] });
 
+  const liveCatalog = catalogPath === undefined ? undefined : readJson<LiveCatalogSnapshot>(catalogPath, "live catalog JSON");
   const report = runInternals({
     redactor,
     ...(advisorOutput !== undefined ? { advisorOutput } : {}),
     ...(sqlFiles.length > 0 ? { sqlFiles } : {}),
     ...(serverFiles.length > 0 ? { serverFiles } : {}),
     ...(exposedSchemas.length > 0 ? { exposedSchemas } : {}),
+    ...(liveCatalog !== undefined ? { liveCatalog } : {}),
     ...(anonReport !== undefined ? { anonReport } : {}),
   });
 

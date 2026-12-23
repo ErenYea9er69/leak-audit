@@ -113,6 +113,36 @@ export async function runStorage(opts: StorageOptions): Promise<StorageReport> {
           notTested.push(`Storage probe for bucket "${target.bucket}" skipped: request budget exhausted.`);
           continue;
         }
+        // Bucket listing probe via guard-approved read-only POST /storage/v1/object/list/<bucket> (limit <= 3)
+        if (opts.guard.stats().remaining > 0) {
+          const listUrl = `${origin}/storage/v1/object/list/${encodeURIComponent(target.bucket)}`;
+          const listStep = `stg.list.${++seq}`;
+          const listOut = await f.request(listUrl, listStep, {
+            method: "POST",
+            headers: { ...headers, "content-type": "application/json" },
+            body: JSON.stringify({ prefix: "", limit: 3, offset: 0 }),
+          });
+          if (listOut.ok) {
+            let count = 0;
+            try {
+              const parsed: unknown = JSON.parse(listOut.got.body);
+              if (Array.isArray(parsed)) count = parsed.length;
+            } catch { /* non-JSON */ }
+            const exposed = listOut.got.status >= 200 && listOut.got.status < 300 && count > 0;
+            objectProbes.push({
+              bucket: target.bucket,
+              path: "(list)",
+              mode: "bucket_list",
+              verdict: exposed ? "EXPOSED" : listOut.got.status >= 200 && listOut.got.status < 300 ? "PROTECTED" : classifyObjectStatus(listOut.got.status),
+              httpStatus: listOut.got.status,
+              bytes: Buffer.byteLength(listOut.got.body),
+              correlationId: listStep,
+              ...(exposed ? { caveat: `Listed ${count} object(s) anonymously via POST /storage/v1/object/list/${target.bucket}.` } : {}),
+            });
+          } else {
+            objectProbes.push({ bucket: target.bucket, path: "(list)", mode: "bucket_list", verdict: "INCONCLUSIVE", httpStatus: null, correlationId: listStep, caveat: listOut.why });
+          }
+        }
         if (target.privatePath !== undefined) {
           const cleanPath = target.privatePath.replace(/^\/+/, "");
           const authUrl = `${origin}/storage/v1/object/authenticated/${encodeURIComponent(target.bucket)}/${cleanPath}`;
@@ -152,13 +182,12 @@ export async function runStorage(opts: StorageOptions): Promise<StorageReport> {
           }
         }
       }
-      notTested.push("Supabase Storage POST /storage/v1/object/list/<bucket> listing probe is not sent directly because the Phase 1 guard refuses POST outside canary_write tables.");
     } catch (e) {
       if (!(e instanceof ReconAbort)) throw e;
       complete = false;
       notTested.push(`Storage HTTP probes stopped early: ${e.code}`);
     }
-    attempted = f.spent;
+    attempted += f.spent;
   } else if ((opts.buckets ?? []).some((b) => b.privatePath !== undefined)) {
     notTested.push("Live private object fetch probes were skipped (requires guard, recorder, projectRef, and anonKey).");
   }

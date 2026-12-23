@@ -25,6 +25,7 @@ export { ReconAbort } from "./recon/fetcher.js";
 export { summarize, writeInventoryFile } from "./recon/inventory.js";
 export type { Handoff, Inventory, ReconResult } from "./recon/inventory.js";
 export { runAnon, COMMON_TABLES, splitSuggestion } from "./anon/run.js";
+export { quickCommand, QUICK_DESCRIPTION, QUICK_TABLE_NAMES, QUICK_USAGE, validateQuickProjectUrl } from "./anon/quick.js";
 export type { AnonOptions } from "./anon/run.js";
 export { classifyRead, classifyEndpoint, classifyControl, parseContentRange } from "./anon/classify.js";
 export type { Classified, Answer } from "./anon/classify.js";
@@ -71,6 +72,8 @@ export type { MassAssignmentTarget } from "./isolation/types.js";
 export { runInternals, summarizeInternals } from "./internals/run.js";
 export type { InternalsOptions } from "./internals/run.js";
 export { parseAdvisorOutput } from "./internals/advisor.js";
+export { LIVE_CATALOG_SQL, analyzeLiveCatalog } from "./internals/catalog.js";
+export type { LiveCatalogSnapshot } from "./internals/catalog.js";
 export { analyzeSqlFiles } from "./internals/sql.js";
 export { auditSecretKeyPaths } from "./internals/secret-paths.js";
 export type {

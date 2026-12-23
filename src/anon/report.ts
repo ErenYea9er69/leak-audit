@@ -125,6 +125,10 @@ export function summarizeAnon(r: AnonReport): string {
     }
   }
   if (r.summary.readableSensitive > 0) lines.push(`SENSITIVE DATA READABLE WITHOUT A LOGIN: ${r.summary.readableSensitive} resource(s), highest level ${r.summary.highestLevel}`);
+  if (r.discoveryCoverage !== undefined) {
+    const c = r.discoveryCoverage;
+    lines.push(`known table coverage  ${c.testedDiscoveredTables}/${c.discoveredTables}${c.discoveredCoveragePercent === null ? "" : ` (${c.discoveredCoveragePercent}%)`} reached; ${c.unreachedDiscoveredTables} not reached`);
+  }
   lines.push(`requests   ${r.requests.attempted} of ${r.requests.cap}${r.complete ? "" : `  STOPPED EARLY${r.aborted !== undefined ? `: ${r.aborted.code}` : ""}`}`);
   if (r.notTested.length > 0) lines.push(`not tested ${r.notTested.length} item(s); see the report`);
   return lines.join("\n");

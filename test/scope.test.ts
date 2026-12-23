@@ -182,3 +182,20 @@ test("a shared hosting domain itself cannot be a host, one app on it can", () =>
   }
   assert.doesNotThrow(() => parseScope(scopeObject(hosts(["my-app.vercel.app", "acme.lovable.app", "app.acme-studio.example"]))));
 });
+
+
+test("read-only scopes do not require an emergency phone, canary write scopes do", () => {
+  const readOnly = scopeObject({
+    allowed_actions: ["read"],
+    canary_tables: [],
+    emergency_contact: { name: "Jane Doe", email: "jane@acme-studio.example" },
+  });
+  assert.doesNotThrow(() => parseScope(readOnly));
+
+  const canaryWrite = scopeObject({
+    allowed_actions: ["read", "canary_write"],
+    canary_tables: ["canary_notes"],
+    emergency_contact: { name: "Jane Doe", email: "jane@acme-studio.example" },
+  });
+  assert.throws(() => parseScope(canaryWrite), /canary_write requires a real E\.164 emergency phone number/);
+});

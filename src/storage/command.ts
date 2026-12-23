@@ -1,18 +1,23 @@
 import { readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { ExitCode, UsageError } from "../errors.js";
+import type { Guard } from "../guard.js";
 import type { SqlFileInput } from "../internals/types.js";
+import { createLedger } from "../ledger.js";
+import { createRecorder } from "../recorder.js";
 import { createRedactor } from "../redact.js";
-import { runStorage, summarizeStorage } from "./run.js";
+import type { Scope } from "../scope.js";
+import { runStorage, summarizeStorage, type StorageProbeTarget } from "./run.js";
 import type { StorageReport } from "./types.js";
 
 const out = (line: string): void => void process.stdout.write(`${line}\n`);
 const MAX_FILE_BYTES = 16 * 1024 * 1024;
 
-export const STORAGE_USAGE = `  stranger-test storage <scope.json> [--sql <file-or-dir>]... [--signed-url <url>]... [--out <file>]`;
-export const STORAGE_DESCRIPTION = `storage   Phase 8 storage policy review (R) and signed-URL TTL/guessability analysis.
-          Reviews storage.buckets and storage.objects SQL policies for public buckets, missing folder-ownership rules,
-          missing WITH CHECK, and broad SELECT access.`;
+export const STORAGE_USAGE = `  stranger-test storage <scope.json> [--sql <file-or-dir>]... [--signed-url <url>]...
+                                     [--project-ref <ref>] [--bucket <name>]... [--private-path <bucket:path>]...
+                                     [--anon-key-env <ENV>] [--out <file>]`;
+export const STORAGE_DESCRIPTION = `storage   Phase 8 storage policy review (R), signed-URL TTL/guessability analysis, and live bucket/object probes
+          (via read-only POST /storage/v1/object/list and GET object fetches when --project-ref and --bucket are passed).`;
 
 function collectSql(targetPath: string): SqlFileInput[] {
   const full = resolve(targetPath);
@@ -44,9 +49,13 @@ export async function storageCommand(
   args: string[],
   ownerTerms: readonly string[] = [],
   say: (line: string) => void = out,
+  live?: { scope: Scope; guard: Guard },
 ): Promise<number> {
   const sqlPaths: string[] = [];
   const signedUrls: string[] = [];
+  const buckets: StorageProbeTarget[] = [];
+  let projectRef: string | undefined;
+  let anonKeyEnv = "ANON_KEY";
   let outPath = `${resolve(scopePath)}.storage.json`;
 
   for (let i = 0; i < args.length; i++) {
@@ -59,6 +68,23 @@ export async function storageCommand(
       const v = args[++i];
       if (v === undefined || v === "") throw new UsageError("--signed-url needs a URL");
       signedUrls.push(v);
+    } else if (f === "--project-ref") {
+      const v = args[++i];
+      if (v === undefined || !/^[a-z]{20}$/.test(v)) throw new UsageError("--project-ref needs a 20-letter Supabase project ref");
+      projectRef = v;
+    } else if (f === "--bucket") {
+      const v = args[++i];
+      if (v === undefined || v === "") throw new UsageError("--bucket needs a bucket name");
+      buckets.push({ bucket: v });
+    } else if (f === "--private-path") {
+      const v = args[++i];
+      const colon = v?.indexOf(":") ?? -1;
+      if (v === undefined || colon <= 0) throw new UsageError("--private-path needs <bucket>:<object-path>");
+      buckets.push({ bucket: v.slice(0, colon), privatePath: v.slice(colon + 1) });
+    } else if (f === "--anon-key-env") {
+      const v = args[++i];
+      if (v === undefined || !/^[A-Z_][A-Z0-9_]{0,63}$/.test(v)) throw new UsageError("--anon-key-env needs an uppercase env var name");
+      anonKeyEnv = v;
     } else if (f === "--out") {
       const v = args[++i];
       if (v === undefined || v === "") throw new UsageError("--out needs a file name");
@@ -68,10 +94,17 @@ export async function storageCommand(
 
   const sqlFiles = sqlPaths.flatMap(collectSql);
   const redactor = createRedactor({ extraTerms: [...ownerTerms] });
+  const anonKey = process.env[anonKeyEnv]?.trim() || undefined;
+  const ledger = live !== undefined && projectRef !== undefined && buckets.length > 0 ? createLedger(live.scope, { redactor }) : undefined;
+  const recorder = live !== undefined && ledger !== undefined ? createRecorder(live.guard, ledger) : undefined;
   const report = await runStorage({
     redactor,
     ...(sqlFiles.length > 0 ? { sqlFiles } : {}),
     ...(signedUrls.length > 0 ? { signedUrls } : {}),
+    ...(buckets.length > 0 ? { buckets } : {}),
+    ...(projectRef !== undefined ? { projectRef } : {}),
+    ...(anonKey !== undefined ? { anonKey } : {}),
+    ...(live !== undefined && recorder !== undefined && ledger !== undefined ? { guard: live.guard, recorder, ledger } : {}),
   });
 
   writeStorageReportFile(outPath, report);

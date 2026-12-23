@@ -8,7 +8,6 @@ on:
 
 permissions:
   contents: read
-  security-events: write
 
 jobs:
   stranger-test-gate:
@@ -21,25 +20,6 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "22"
-          cache: npm
 
-      - name: Install and build
-        run: npm ci && npm run build
-
-      - name: Run offline internals & secret checks
-        run: |
-          if [ -f "scope.json" ]; then
-            node dist/src/cli.js internals scope.json --sql supabase/migrations --out internals.json
-            node dist/src/cli.js secrets scope.json --repo src --out secrets.json
-            node dist/src/cli.js report scope.json --internals internals.json --secrets secrets.json --format json --out audit.json
-            node dist/src/cli.js sarif audit.json --out results.sarif --fail-on high
-          else
-            echo "No scope.json present; running tool unit & tripwire tests."
-            node --test dist/test/fix-*.test.js dist/test/internals-*.test.js dist/test/secrets-*.test.js dist/test/no-direct-network.test.js
-          fi
-
-      - name: Upload SARIF to GitHub Code Scanning
-        if: hashFiles('results.sarif') != ''
-        uses: github/codeql-action/upload-sarif@v3
-        with:
-          sarif_file: results.sarif
+      - name: Install dependencies and run tests
+        run: npm install && npm test

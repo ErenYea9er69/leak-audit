@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomInt } from "node:crypto";
 import type { Guard } from "../guard.js";
 import type { Ledger } from "../ledger.js";
 import type { Recorder } from "../recorder.js";
@@ -16,12 +16,12 @@ import { VERSION } from "../version.js";
 // would (the publishable key and no session) and record whether data came back.
 //
 // What this section sends, all of it through the guard:
-//   * GET /rest/v1/<table>?select=*&limit=3        PostgREST runs every GET read-only, and the guard caps `limit` at 3
-//   * GET /rest/v1/rpc/<function>?limit=3          a function with no arguments; PostgREST refuses writes inside a GET
-//   * with --endpoints only: GET of an Edge Function or of an /api path the code names. A GET to an application route
-//     can have side effects that no guard can know about, so these are off unless the owner asks for them.
-// It never sends a POST, so GraphQL and server actions are listed as not tested. It sends no key other than the
-// publishable one the page itself ships.
+//   * GET /rest/v1/<table>?select=*&limit=1        first row + one bounded follow-up sample request (combined <= 3)
+//   * POST /graphql/v1                            pg_graphql query selecting __typename only, every Collection capped at 3
+//   * POST /rest/v1/rpc/<function>?limit=3         SQL/catalog verified stable RPCs, allowlisted and pinned to public schema
+//   * with --endpoints only: GET of app/Edge routes; these may have side effects and are opt-in.
+// Server Actions stay untested: their request payloads and server-side effects cannot be proven read-only from a route name.
+// It sends no key other than the publishable key from the deployed app.
 //
 // Before reading anything it makes one control request for a table that cannot exist. A server that accepted the key
 // answers 404 PGRST205; a server that rejected it answers 401. Without that, a stale or mistyped key would turn every
@@ -43,8 +43,12 @@ export interface AnonOptions {
   endpoints?: boolean;
   /** Table names the owner knows about and the code does not spell out. */
   extraTables?: readonly string[];
+  /** RPC names proved row-returning and STABLE/IMMUTABLE by SQL/catalog evidence and also listed in scope.read_only_post_rpcs. */
+  safePostRpcs?: readonly string[];
   /** Also try a built-in list of common table names that the code does not mention. Off by default: it costs one request per name. */
   guessTables?: boolean;
+  /** Optional restricted set for quick mode; defaults to COMMON_TABLES. */
+  guessTableNames?: readonly string[];
   /** Most tables asked about because the server suggested them in an error. Default 10. */
   maxHintFollowups?: number;
   /** Most one-row requests spent per table on finding its size when the server does not count. Default 10. */
@@ -100,7 +104,7 @@ export async function runAnon(opts: AnonOptions): Promise<AnonReport> {
   const f = createFetcher({ guard, recorder, maxRequests: cap });
   const rawKeys = handoff.supabase.flatMap((p) => p.keys.map((k) => k.value));
   const rowValues = new Set<string>();
-  const notTested: string[] = [];
+  const notTested: string[] = [...inventory.notTested];
   const projects: ProjectReport[] = [];
   let aborted: { code: string; message: string } | undefined;
   let complete = true;
@@ -153,6 +157,20 @@ export async function runAnon(opts: AnonOptions): Promise<AnonReport> {
   const sensitive = readable.filter((r) => r.sensitivity !== undefined && (r.sensitivity.level === "medium" || r.sensitivity.level === "high"));
   const highest = readable.reduce<SensitivityLevel>((acc, r) => maxLevel(acc, r.sensitivity?.level ?? "none"), "none");
   const head = opts.ledger?.head();
+  const knownTables = new Set<string>();
+  for (const r of inventory.resources) {
+    if (r.kind === "table" || r.kind === "realtime_table") knownTables.add(`${r.schema ?? "public"}.${r.name}`);
+  }
+  for (const name of opts.extraTables ?? []) knownTables.add(`public.${name}`);
+  const testedKnownTables = new Set<string>();
+  for (const p of projects) {
+    for (const r of p.results) {
+      if (r.kind === "table" && r.source !== "guess" && r.source !== "server_hint") testedKnownTables.add(`${r.schema ?? "public"}.${r.name}`);
+    }
+  }
+  const discoveredTables = knownTables.size;
+  const testedDiscoveredTables = [...knownTables].filter((k) => testedKnownTables.has(k)).length;
+  const unreachedDiscoveredTables = Math.max(0, discoveredTables - testedDiscoveredTables);
   const report: AnonReport = {
     schema: 1,
     tool: `stranger-test ${VERSION}`,
@@ -171,6 +189,17 @@ export async function runAnon(opts: AnonOptions): Promise<AnonReport> {
       highestLevel: highest,
     },
     projects,
+    discoveryCoverage: {
+      fromCode: inventory.resources.filter((r) => r.kind === "table" || r.kind === "realtime_table").length,
+      fromExtraFlag: (opts.extraTables ?? []).length,
+      fromServerHints: all.filter((r) => r.source === "server_hint").length,
+      fromGuesses: projects.reduce((acc, p) => acc + (p.guessed?.tried ?? 0), 0),
+      discoveredTables,
+      testedDiscoveredTables,
+      unreachedDiscoveredTables,
+      discoveredCoveragePercent: discoveredTables === 0 ? null : Math.round((testedDiscoveredTables / discoveredTables) * 100),
+      note: "Coverage denominator is the unique table names found in public code plus --table flags. It is not the deployed schema's table count. Guessed names and server hints are reported separately.",
+    },
     notTested: [...new Set(notTested)],
   };
   return sanitizeReport(report, redactor, rawKeys, rowValues);
@@ -229,6 +258,11 @@ export async function runAnon(opts: AnonOptions): Promise<AnonReport> {
       const result = await probe(item, index, origin, target, usable.value, keyMode);
       project.results.push(result);
       noteHint(result);
+      if (item.kind === "table" && (item.schema === undefined || item.schema === "public") && hasPgGraphqlRoute(inventory) && f.remaining() > 0) {
+        index++;
+        const gql = await probeGraphql(item, index, origin, usable.value, keyMode);
+        project.results.push(gql);
+      }
     }
 
     // Common table names the code never mentions. A name the server says does not exist is counted, not listed.
@@ -236,7 +270,7 @@ export async function runAnon(opts: AnonOptions): Promise<AnonReport> {
       let tried = 0;
       let notFound = 0;
       let stoppedEarly: string | undefined;
-      for (const name of COMMON_TABLES) {
+      for (const name of opts.guessTableNames ?? COMMON_TABLES) {
         if (asked(name)) continue;
         if (f.remaining() <= 0) {
           stoppedEarly = "request budget";
@@ -289,10 +323,18 @@ export async function runAnon(opts: AnonOptions): Promise<AnonReport> {
     let classify: (a: Answer) => Classified;
     const profile: Record<string, string> = item.schema !== undefined && item.schema !== "public" ? { "Accept-Profile": item.schema } : {};
     if (kind === "table") {
-      spec = { url: `${origin}/rest/v1/${encodeURIComponent(item.name)}?select=*&limit=${sample}`, keyMode, extra: { Prefer: "count=estimated", ...profile } };
+      // One row discovers columns and becomes part of the final sample. A second bounded
+      // request prefers newest rows or a random offset; the combined sensitivity window stays <= sample.
+      spec = { url: `${origin}/rest/v1/${encodeURIComponent(item.name)}?select=*&limit=1`, keyMode, extra: { Prefer: "count=estimated", ...profile } };
       classify = (a) => classifyRead("table", a);
     } else if (kind === "rpc") {
-      spec = { url: `${origin}/rest/v1/rpc/${encodeURIComponent(item.name)}?limit=${sample}`, keyMode, extra: { ...profile } };
+      const approvedPost = (item.schema === undefined || item.schema === "public") && (opts.safePostRpcs ?? []).some((name) => name.toLowerCase() === item.name.toLowerCase());
+      spec = {
+        url: `${origin}/rest/v1/rpc/${encodeURIComponent(item.name)}?limit=${sample}`,
+        keyMode,
+        ...(approvedPost ? { method: "POST" as const, body: "{}" } : {}),
+        extra: { ...profile, ...(approvedPost ? { "content-type": "application/json", "Accept-Profile": "public", "Content-Profile": "public" } : {}) },
+      };
       classify = (a) => classifyRead("rpc", a);
     } else if (kind === "edge_function") {
       spec = { url: `${origin}/functions/v1/${encodeURIComponent(item.name)}`, keyMode, extra: {} };
@@ -303,9 +345,20 @@ export async function runAnon(opts: AnonOptions): Promise<AnonReport> {
     }
     const step = corr(index, kind === "table" ? "t" : kind === "rpc" ? "r" : kind === "edge_function" ? "e" : "p", item.name);
     ids.push(step);
-    const base = { kind, name: item.name, ...(item.schema !== undefined ? { schema: item.schema } : {}), target: kind === "api_path" ? target : new URL(origin).hostname.split(".")[0] ?? origin };
+    const base = {
+      kind,
+      name: item.name,
+      ...(item.schema !== undefined ? { schema: item.schema } : {}),
+      target: kind === "api_path" ? target : new URL(origin).hostname.split(".")[0] ?? origin,
+      method: spec.method ?? "GET",
+      transport: "postgrest" as const,
+    };
 
-    const out = await f.get(spec.url, step, { headers: headersFor(spec, key) });
+    const out = await f.request(spec.url, step, {
+      method: spec.method ?? "GET",
+      headers: headersFor(spec, key),
+      ...(spec.body !== undefined ? { body: spec.body } : {}),
+    });
     if (!out.ok) {
       return {
         ...base,
@@ -325,8 +378,41 @@ export async function runAnon(opts: AnonOptions): Promise<AnonReport> {
     if (cls.verdict === "READABLE" && cls.data !== undefined) {
       collectValues(cls.data, rowValues);
       columns = columnsOf(cls.data);
-      sensitivity = classifySensitivity(cls.data, item.name);
-      if (kind === "table") count = await countRows(spec, out.got, cls.returned ?? 0, columns, key, step, ids);
+      let sampleData: unknown = Array.isArray(cls.data) ? cls.data.slice(0, sample) : cls.data;
+      // Classify one bounded window only. Prefer newest rows when a timestamp exists; otherwise sample a random offset.
+      // The first response supplies column names and a count estimate. It is never unioned with the second window.
+      const orderCol = kind === "table" ? columns.find((c) => /^(?:created_at|updated_at|inserted_at|createdat|timestamp|date)$/i.test(c) && IDENT.test(c)) : undefined;
+      const sampleLimit = Math.max(0, sample - 1);
+      const initialTotal = parseContentRange(out.got.headers["content-range"])?.total;
+      if (kind === "table" && sampleLimit > 0 && f.remaining() > 0 && (initialTotal === null || initialTotal === undefined || initialTotal > 1)) {
+        const resampleUrl = new URL(spec.url);
+        if (orderCol !== undefined) {
+          resampleUrl.searchParams.set("order", `${orderCol}.desc`);
+        } else {
+          // Uniformly choose among valid offsets when count is available. Without it, use a bounded random offset.
+          const maxOffset = initialTotal !== null && initialTotal !== undefined
+            ? Math.max(0, Math.min(initialTotal - sampleLimit, 1_000_000))
+            : 100;
+          resampleUrl.searchParams.set("offset", String(maxOffset === 0 ? 0 : randomInt(0, maxOffset + 1)));
+        }
+        resampleUrl.searchParams.set("limit", String(sampleLimit));
+        const resampleStep = `${step}.sample`;
+        ids.push(resampleStep);
+        const resampleOut = await f.get(resampleUrl.toString().replace(/%2A/g, "*"), resampleStep, { headers: headersFor({ ...spec, method: "GET", body: undefined, extra: profile }, key) });
+        if (resampleOut.ok && (resampleOut.got.status === 200 || resampleOut.got.status === 206)) {
+          try {
+            const parsedSample: unknown = JSON.parse(resampleOut.got.body);
+            if (Array.isArray(parsedSample) && parsedSample.length > 0) {
+              const window = [...(Array.isArray(cls.data) ? cls.data.slice(0, 1) : []), ...parsedSample.slice(0, sampleLimit)];
+              const unique = window.filter((row, i) => window.findIndex((candidate) => JSON.stringify(candidate) === JSON.stringify(row)) === i);
+              collectValues(parsedSample.slice(0, sampleLimit), rowValues);
+              sampleData = unique.slice(0, sample);
+            }
+          } catch { /* keep the initial bounded window */ }
+        }
+      }
+      sensitivity = classifySensitivity(sampleData, item.name);
+      if (kind === "table") count = await countRows(spec, out.got, cls.returned ?? 0, columns, key, step, ids, 1);
     }
     const reproduction = buildReproduction(spec, { verdict: cls.verdict, outcome: cls.outcome, httpStatus: out.got.status, returned: cls.returned, count, code: cls.code, noun });
     return {
@@ -346,15 +432,67 @@ export async function runAnon(opts: AnonOptions): Promise<AnonReport> {
     };
   }
 
+  async function probeGraphql(item: Planned, index: number, origin: string, key: string, keyMode: KeyMode): Promise<ResourceResult> {
+    const step = corr(index, "g", item.name);
+    const body = JSON.stringify({ query: `query { ${item.name}Collection(first: ${sample}) { edges { node { __typename } } } }` });
+    const spec: RequestSpec = {
+      url: `${origin}/graphql/v1`,
+      keyMode,
+      method: "POST",
+      body,
+      extra: { "content-type": "application/json" },
+    };
+    const base = { kind: "table" as const, name: item.name, target: new URL(origin).hostname.split(".")[0] ?? origin, method: "POST" as const, transport: "graphql" as const };
+    const out = await f.request(spec.url, step, { method: "POST", headers: headersFor(spec, key), body });
+    if (!out.ok) {
+      return { ...base, verdict: "INCONCLUSIVE", outcome: "failed", httpStatus: null, returned: null, caveat: `GraphQL POST did not complete (${out.why}).`, correlationIds: [step] };
+    }
+    let parsed: unknown;
+    try { parsed = JSON.parse(out.got.body); } catch {
+      return { ...base, verdict: "INCONCLUSIVE", outcome: "not_json", httpStatus: out.got.status, returned: null, caveat: "GraphQL answered with a non-JSON body.", correlationIds: [step] };
+    }
+    const root = parsed as Record<string, unknown>;
+    const data = typeof root === "object" && root !== null && typeof root["data"] === "object" && root["data"] !== null ? root["data"] as Record<string, unknown> : undefined;
+    const collection = data?.[`${item.name}Collection`];
+    const edges = typeof collection === "object" && collection !== null && Array.isArray((collection as Record<string, unknown>)["edges"])
+      ? (collection as Record<string, unknown>)["edges"] as unknown[] : undefined;
+    if (out.got.status >= 200 && out.got.status < 300 && edges !== undefined) {
+      const returned = Math.min(sample, edges.length);
+      const readable = returned > 0;
+      return {
+        ...base,
+        verdict: readable ? "READABLE" : "NOT_READABLE",
+        outcome: readable ? "rows" : "empty",
+        httpStatus: out.got.status,
+        returned,
+        columns: ["__typename"],
+        caveat: "GraphQL POST row reachability was tested with __typename only. No row values or sensitive columns were requested, so this does not grade column-level PII exposure.",
+        correlationIds: [step],
+        reproduction: buildReproduction(spec, { verdict: readable ? "READABLE" : "NOT_READABLE", outcome: readable ? "rows" : "empty", httpStatus: out.got.status, returned, noun: "row" }),
+      };
+    }
+    const errors = Array.isArray(root["errors"]) ? root["errors"] : [];
+    return {
+      ...base,
+      verdict: "INCONCLUSIVE",
+      outcome: out.got.status === 401 || out.got.status === 403 ? "unauthorized" : "unexpected_shape",
+      httpStatus: out.got.status,
+      returned: null,
+      caveat: errors.length > 0 ? `GraphQL returned ${errors.length} error(s); the response did not prove row visibility.` : "GraphQL response did not contain the expected collection edge shape.",
+      correlationIds: [step],
+      reproduction: buildReproduction(spec, { verdict: "INCONCLUSIVE", outcome: out.got.status === 401 || out.got.status === 403 ? "unauthorized" : "unexpected_shape", httpStatus: out.got.status, returned: null, noun: "row" }),
+    };
+  }
+
   /**
    * How many rows a stranger could read. First choice is the Content-Range total that `Prefer: count=estimated` asks for
    * (exact up to the server's max-rows, a planner estimate beyond it, so the database never counts a huge table).
    * If the server ignored the header, page one row at a time, doubling and then halving, within `maxCountProbes` requests.
    */
-  async function countRows(spec: RequestSpec, got: Got, returned: number, columns: string[], key: string, step: string, ids: string[]): Promise<CountEstimate | undefined> {
+  async function countRows(spec: RequestSpec, got: Got, returned: number, columns: string[], key: string, step: string, ids: string[], requestedLimit: number): Promise<CountEstimate | undefined> {
     const range = parseContentRange(got.headers["content-range"]);
     if (range?.total !== null && range?.total !== undefined) return { value: Math.max(range.total, returned), basis: "header", lowerBound: false };
-    if (returned < sample) return { value: returned, basis: "sample", lowerBound: false };
+    if (returned < requestedLimit) return { value: returned, basis: "sample", lowerBound: false };
     if (maxProbes === 0) return { value: returned, basis: "pagination", lowerBound: true };
 
     const column = columns.find((c) => IDENT.test(c)) ?? "*";
@@ -391,6 +529,13 @@ export async function runAnon(opts: AnonOptions): Promise<AnonReport> {
     }
     return { value: lo, basis: "pagination", lowerBound: lo < hi };
   }
+}
+
+function hasPgGraphqlRoute(inv: Inventory): boolean {
+  return inv.routes.graphql.some((g) => {
+    if (g.status !== "answers" && g.status !== "present") return false;
+    try { return new URL(g.path, inv.target.url).pathname === "/graphql/v1"; } catch { return false; }
+  });
 }
 
 function safeHost(url: string): string {
@@ -460,9 +605,12 @@ function standingLimits(inv: Inventory, h: Handoff, endpoints: boolean, guess: b
   if (!endpoints && (n("edge_function") > 0 || inv.routes.apiPaths.length > 0)) {
     notTested.push(`${n("edge_function")} Edge Function(s) and ${inv.routes.apiPaths.length} API path(s) were not called: a GET to an application route can have side effects. Run with --endpoints to include them.`);
   }
-  if (inv.routes.graphql.some((g) => g.status !== "not_found") || inv.routes.serverActions.length > 0) {
-    notTested.push("GraphQL and server actions take POST. The guard refuses POST, so they were not tested.");
+  if (!hasPgGraphqlRoute(inv) && inv.routes.graphql.some((g) => g.status !== "not_found")) {
+    notTested.push("A GraphQL route was discovered, but it was not the supported Supabase pg_graphql endpoint /graphql/v1; no POST was sent.");
+  }
+  if (inv.routes.serverActions.length > 0) {
+    notTested.push("Next.js Server Actions remain untested. Their POST payloads and server-side effects cannot be established safely from client bundles; static server-source analysis is the supported evidence path.");
   }
   if (guess !== true) notTested.push("Only tables the code names (or --table gives) were asked about. A table the code never mentions is not found unless the server suggested it in an error; --guess-tables also tries common names.");
-  notTested.push("A table that answers 200 with no rows may be empty or may be protected by row level security; a stranger cannot tell which. Only the first three rows were read.");
+  notTested.push("A table that answers 200 with no rows may be empty or may be protected by row level security; a stranger cannot tell which. Sensitivity grading uses one sample window of at most three rows. For known tables, the discoveryCoverage fields report how many were actually reached.");
 }

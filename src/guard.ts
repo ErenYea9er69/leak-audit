@@ -168,6 +168,7 @@ export function createGuard(scope: Scope, opts: GuardOptions = {}): Guard {
 
   const actions = new Set<string>(scope.allowed_actions);
   const canary = new Set<string>(scope.canary_tables);
+  const readOnlyPostRpcs = new Set<string>((scope.read_only_post_rpcs ?? []).map((r) => r.toLowerCase()));
   const projectHosts = scope.targets.supabase_projects.map((ref) => `${ref}.supabase.co`);
   const hostPatterns = [...scope.targets.hosts, ...projectHosts];
   const apiBases = scope.targets.api_bases.map((b) => new URL(b));
@@ -257,7 +258,74 @@ export function createGuard(scope: Scope, opts: GuardOptions = {}): Guard {
     return m && canary.has(m[1]!) ? m[1]! : null;
   }
 
-  function assertAction(method: string, u: URL, body: string | undefined): void {
+  function isReadOnlyPost(method: string, u: URL, body: string | undefined): boolean {
+    if (method !== "POST" || body === undefined || !projectHosts.includes(u.hostname)) return false;
+    if (Buffer.byteLength(body, "utf8") > 8 * 1024) return false;
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(body);
+    } catch {
+      return false;
+    }
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return false;
+    const obj = parsed as Record<string, unknown>;
+
+    // 1. Supabase Storage bucket listing. Only the documented list arguments are accepted,
+    // and offset must be zero so the probe cannot walk through a bucket in repeated requests.
+    if (/^\/storage\/v1\/object\/list\/[A-Za-z0-9._-]+$/.test(u.pathname)) {
+      const allowed = new Set(["prefix", "limit", "offset", "sortBy", "search"]);
+      if (Object.keys(obj).some((k) => !allowed.has(k))) return false;
+      const lim = obj["limit"];
+      const offset = obj["offset"];
+      const prefix = obj["prefix"];
+      const search = obj["search"];
+      const sortBy = obj["sortBy"];
+      if (typeof lim !== "number" || !Number.isInteger(lim) || lim < 1 || lim > MAX_LIMIT) return false;
+      if (offset !== undefined && offset !== 0) return false;
+      if (prefix !== undefined && (typeof prefix !== "string" || prefix.length > 200 || prefix.includes("\\") || prefix.split("/").some((part) => part === ".."))) return false;
+      if (search !== undefined && (typeof search !== "string" || search.length > 100)) return false;
+      if (sortBy !== undefined) {
+        if (typeof sortBy !== "object" || sortBy === null || Array.isArray(sortBy)) return false;
+        const sort = sortBy as Record<string, unknown>;
+        if (Object.keys(sort).some((k) => !["column", "order"].includes(k))) return false;
+        if (sort["column"] !== undefined && !["name", "created_at", "updated_at", "last_accessed_at"].includes(String(sort["column"]))) return false;
+        if (sort["order"] !== undefined && !["asc", "desc"].includes(String(sort["order"]).toLowerCase())) return false;
+      }
+      return true;
+    }
+
+    // 2. pg_graphql query. The body must match the runner shape exactly: one Collection, a literal
+    // first/last limit <= 3, and __typename only. It cannot select user columns or pass variables.
+    if (u.pathname === "/graphql/v1") {
+      if (Object.keys(obj).some((k) => !["query", "operationName", "variables"].includes(k))) return false;
+      if (obj["operationName"] !== undefined && (typeof obj["operationName"] !== "string" || obj["operationName"].length > 80)) return false;
+      if (obj["variables"] !== undefined && (typeof obj["variables"] !== "object" || obj["variables"] === null || Array.isArray(obj["variables"]) || Object.keys(obj["variables"] as object).length !== 0)) return false;
+      const q = obj["query"];
+      if (typeof q !== "string" || q.length === 0 || q.length > 4096) return false;
+      // Accept only the exact shape emitted by the runner. A generic bounded GraphQL query
+      // could still select email, billing or other sensitive fields from three rows.
+      const stripped = q.replace(/#[^\n]*/g, " ").trim();
+      const safeQuery = /^(?:query\s*)?\{\s*[A-Za-z_][A-Za-z0-9_]*Collection\s*\(\s*(?:first|last)\s*:\s*[1-3]\s*\)\s*\{\s*edges\s*\{\s*node\s*\{\s*__typename\s*\}\s*\}\s*\}\s*\}$/;
+      if (!safeQuery.test(stripped)) return false;
+      return true;
+    }
+
+    // 3. SQL-reviewed read-only RPC. The scope allowlist is an explicit operator approval; the
+    // anon command adds this name only after SQL/catalog evidence says STABLE/IMMUTABLE + set-returning.
+    const rpcMatch = /^\/rest\/v1\/rpc\/([A-Za-z_][A-Za-z0-9_]{0,62})$/.exec(u.pathname);
+    if (rpcMatch !== null && readOnlyPostRpcs.has(rpcMatch[1]!.toLowerCase())) {
+      const lim = u.searchParams.get("limit");
+      if (lim === null || !/^\d{1,3}$/.test(lim) || Number(lim) < 1 || Number(lim) > MAX_LIMIT) return false;
+      if ([...u.searchParams.keys()].some((k) => k !== "limit")) return false;
+      // The runner sends no args. Argument-bearing calls could trigger unusual extension or
+      // remote side effects even when PostgreSQL sees a STABLE/IMMUTABLE function.
+      return Object.keys(obj).length === 0;
+    }
+
+    return false;
+  }
+
+  function assertAction(method: string, u: URL, body: string | undefined, requestHeaders?: Record<string, string>): void {
     if (body !== undefined) {
       if (typeof body !== "string") throw new InvalidRequestError("body must be a string");
       if (Buffer.byteLength(body, "utf8") > MAX_BODY_BYTES) throw new InvalidRequestError(`body is larger than ${MAX_BODY_BYTES} bytes`);
@@ -265,6 +333,24 @@ export function createGuard(scope: Scope, opts: GuardOptions = {}): Guard {
     if (READ_METHODS.has(method)) {
       if (!actions.has("read")) throw new ActionNotAllowedError("read is not in allowed_actions");
       if (body !== undefined) throw new ActionNotAllowedError(`${method} with a body is not allowed`);
+      return;
+    }
+    if (isReadOnlyPost(method, u, body)) {
+      if (!actions.has("read")) throw new ActionNotAllowedError("read is not in allowed_actions");
+      // Approved RPC names come from public-schema SQL/catalog evidence. PostgREST's
+      // configured default schema can differ from public, so an RPC POST must pin both
+      // the function lookup and response schema explicitly, not merely avoid private headers.
+      const normalizedHeaders = new Map(Object.entries(requestHeaders ?? {}).map(([name, value]) => [name.toLowerCase(), value]));
+      for (const [name, value] of normalizedHeaders) {
+        if (SCHEMA_HEADERS.has(name) && (typeof value !== "string" || value.trim().toLowerCase() !== "public")) {
+          throw new ActionNotAllowedError(`${name} on an approved read-only POST may only select the public schema`);
+        }
+      }
+      if (/^\/rest\/v1\/rpc\/[A-Za-z_][A-Za-z0-9_]{0,62}$/.test(u.pathname)) {
+        if (normalizedHeaders.get("accept-profile")?.trim().toLowerCase() !== "public" || normalizedHeaders.get("content-profile")?.trim().toLowerCase() !== "public") {
+          throw new ActionNotAllowedError("approved read-only RPC POSTs require both Accept-Profile: public and Content-Profile: public");
+        }
+      }
       return;
     }
     if (WRITE_METHODS.has(method)) {
@@ -361,7 +447,7 @@ export function createGuard(scope: Scope, opts: GuardOptions = {}): Guard {
     assertInTargets(url);
     assertPathShape(url);
     assertQuerySafe(url);
-    assertAction(method, url, req.body);
+    assertAction(method, url, req.body, req.headers);
     assertLimit(method, url);
     if (req.body !== undefined) assertNoSecretKey(req.body, "request body");
     const headers = buildHeaders(req.headers, method);

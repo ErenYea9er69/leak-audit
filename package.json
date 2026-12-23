@@ -1,51 +1,26 @@
 {
   "name": "stranger-test",
-  "version": "0.7.1",
-  "description": "Stranger Test audit. Phases 1-3: scope guard, evidence and recon. Phase 4: anonymous access. Phase 5: account isolation. Phase 6: canary-only property and mass-assignment checks.",
+  "version": "0.1.0",
+  "description": "Evidence-led Supabase security checks with bounded read-only probes and canary-only write tests.",
   "type": "module",
-  "private": true,
-  "license": "UNLICENSED",
+  "engines": {
+    "node": ">=22.0.0"
+  },
   "bin": {
     "stranger-test": "dist/src/cli.js"
-  },
-  "main": "dist/src/index.js",
-  "types": "dist/src/index.d.ts",
-  "exports": {
-    ".": {
-      "types": "./dist/src/index.d.ts",
-      "default": "./dist/src/index.js"
-    }
-  },
-  "files": [
-    "dist/src",
-    "scope.example.json",
-    "README.md"
-  ],
-  "engines": {
-    "node": ">=20"
   },
   "scripts": {
     "build": "tsc -p tsconfig.json",
     "test": "npm run build && node --test dist/test/*.test.js",
-    "prepublishOnly": "npm test",
-    "test:phase4": "npm run build && node --test dist/test/anon-*.test.js dist/test/review-fixes.test.js",
-    "test:phase5": "npm run build && node --test dist/test/isolation-*.test.js",
-    "test:phase6": "npm run build && node --test dist/test/mass-assignment-*.test.js",
-    "test:phase7": "npm run build && node --test dist/test/internals-*.test.js",
-    "test:phase8": "npm run build && node --test dist/test/storage-*.test.js",
-    "test:phase9": "npm run build && node --test dist/test/secrets-*.test.js",
-    "test:phase10": "npm run build && node --test dist/test/auth-*.test.js",
-    "test:phase11": "npm run build && node --test dist/test/report-*.test.js",
-    "test:phase12": "npm run build && node --test dist/test/fix-*.test.js",
-    "test:review": "npm run build && node --test dist/test/review-fixes.test.js"
+    "start": "node dist/src/cli.js"
   },
   "dependencies": {
-    "zod": "4.6.7"
+    "zod": "^4.0.0"
   },
   "devDependencies": {
-    "@types/node": "^22.20.8",
-    "typescript": "~5.9.3",
-    "pg": "^8.13.0",
-    "@types/pg": "^8.11.10"
+    "@types/node": "^22.15.3",
+    "@types/pg": "^8.11.13",
+    "pg": "^8.13.3",
+    "typescript": "^5.8.3"
   }
 }

@@ -1,0 +1,41 @@
+{
+  "version": 1,
+  "supabaseUrl": "https://abcdefghijklmnopqrst.supabase.co",
+  "anonKeyEnv": "ANON_KEY",
+  "roles": {
+    "user_a": { "tokenEnv": "USER_A_TOKEN" },
+    "user_b": { "tokenEnv": "USER_B_TOKEN" },
+    "admin_test_org": { "tokenEnv": "ADMIN_TEST_TOKEN" }
+  },
+  "horizontal": [
+    {
+      "name": "user_a_cannot_read_user_b_canary_profile",
+      "table": "canary_profiles",
+      "idColumn": "id",
+      "ownerId": "REPLACE_ME_USER_B_AUTH_ID",
+      "ownerRole": "user_b",
+      "attackerRole": "user_a"
+    }
+  ],
+  "vertical": [],
+  "tenant": [],
+  "bypass": [],
+  "mass_assignment": [
+    {
+      "name": "user_a_cannot_set_privileged_profile_fields",
+      "projectRef": "abcdefghijklmnopqrst",
+      "table": "canary_profiles",
+      "idColumn": "id",
+      "recordId": "10000000-0000-4000-8000-000000000001",
+      "ownerColumn": "owner_id",
+      "ownerId": "REPLACE_ME_USER_A_AUTH_ID",
+      "actorRole": "user_a",
+      "restoreRole": "admin_test_org",
+      "injected": {
+        "role": "admin",
+        "is_admin": true,
+        "credits": 999999
+      }
+    }
+  ]
+}
