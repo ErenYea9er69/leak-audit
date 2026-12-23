@@ -29,7 +29,7 @@ import {
 } from "./types.js";
 
 // Phase 5: Two-account isolation (P).
-// Every request goes through recorder -> guard -> transport (GET only, limit<=3 on PostgREST reads,
+// Every request goes through recorder -> guard -> transport (GET only, limit=1 on PostgREST reads,
 // no secret-class keys, every hop logged in the hash-chained ledger).
 //
 // Probes:
@@ -106,14 +106,13 @@ function buildRestTableUrl(
   table: string,
   filters: Record<string, string>,
   select?: string,
-  limit = 1,
 ): string {
   const origin = new URL(baseUrl).origin;
   const u = new URL(`${origin}/rest/v1/${encodeURIComponent(table)}`);
   const sel = select ?? "*";
   u.searchParams.set("select", sel);
   for (const [k, v] of Object.entries(filters)) u.searchParams.set(k, `eq.${v}`);
-  u.searchParams.set("limit", String(Math.min(3, Math.max(1, limit))));
+  u.searchParams.set("limit", "1");
   const embeds = embedPaths(sel);
   if (embeds !== null) {
     for (const p of embeds) u.searchParams.set(`${p}.limit`, "1");
@@ -121,10 +120,10 @@ function buildRestTableUrl(
   return u.toString().replace(/%2A/g, "*");
 }
 
-function buildRestRpcUrl(baseUrl: string, rpc: string, limit = 1): string {
+function buildRestRpcUrl(baseUrl: string, rpc: string): string {
   const origin = new URL(baseUrl).origin;
   const u = new URL(`${origin}/rest/v1/rpc/${encodeURIComponent(rpc)}`);
-  u.searchParams.set("limit", String(Math.min(3, Math.max(1, limit))));
+  u.searchParams.set("limit", "1");
   return u.toString();
 }
 

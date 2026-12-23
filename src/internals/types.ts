@@ -53,6 +53,10 @@ export interface RlsCoverageEntry {
   };
   missingOperations: ("SELECT" | "INSERT" | "UPDATE" | "DELETE")[];
   policyCount: number;
+  /** Defined only when live ACL evidence was included in the catalog snapshot. */
+  anonSelectable?: boolean;
+  authenticatedSelectable?: boolean;
+  grantsKnown?: boolean;
   file?: string;
 }
 
@@ -62,6 +66,8 @@ export interface ViewEntry {
   materialized: boolean;
   securityInvoker: boolean;
   revokedFromPublicApi: boolean;
+  /** Live catalog flag. False means no anon/authenticated SELECT grant plus schema USAGE was found. */
+  dataApiSelectable?: boolean;
   file?: string;
   line?: number;
 }
@@ -69,6 +75,7 @@ export interface ViewEntry {
 export interface FunctionEntry {
   schema: string;
   name: string;
+  identityArguments?: string;
   /** PostgreSQL volatility contract. Unknown is never eligible for a read-only POST probe. */
   volatility?: "IMMUTABLE" | "STABLE" | "VOLATILE" | "UNKNOWN";
   /** True only for SETOF/TABLE-returning functions, which can be capped with PostgREST limit. */
@@ -87,6 +94,8 @@ export interface GrantEntry {
   object: string;
   privileges: string[];
   grantee: string;
+  /** true when PostgreSQL has_*_privilege() confirms effective access, including inherited roles and PUBLIC. */
+  effective?: boolean;
   file?: string;
   line?: number;
 }
@@ -94,7 +103,7 @@ export interface GrantEntry {
 export interface SecretKeyPathEntry {
   file: string;
   line: number;
-  kind: "service_role_env" | "service_role_literal" | "sb_secret_literal" | "admin_client";
+  kind: "service_role_env" | "supabase_secret_env" | "sb_secret_literal" | "admin_client";
   hasAuthzCheck: boolean;
   authzSignals: string[];
 }

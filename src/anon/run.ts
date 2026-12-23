@@ -1,4 +1,4 @@
-import { randomBytes, randomInt } from "node:crypto";
+import { randomBytes } from "node:crypto";
 import type { Guard } from "../guard.js";
 import type { Ledger } from "../ledger.js";
 import type { Recorder } from "../recorder.js";
@@ -16,9 +16,9 @@ import { VERSION } from "../version.js";
 // would (the publishable key and no session) and record whether data came back.
 //
 // What this section sends, all of it through the guard:
-//   * GET /rest/v1/<table>?select=*&limit=1        first row + one bounded follow-up sample request (combined <= 3)
-//   * POST /graphql/v1                            pg_graphql query selecting __typename only, every Collection capped at 3
-//   * POST /rest/v1/rpc/<function>?limit=3         SQL/catalog verified stable RPCs, allowlisted and pinned to public schema
+//   * GET /rest/v1/<table>?select=*&limit=1        at most one row per request
+//   * POST /graphql/v1                            pg_graphql query selecting __typename only, every Collection capped at 1
+//   * POST /rest/v1/rpc/<function>?limit=1         SQL/catalog verified stable RPCs, allowlisted and pinned to public schema
 //   * with --endpoints only: GET of app/Edge routes; these may have side effects and are opt-in.
 // Server Actions stay untested: their request payloads and server-side effects cannot be proven read-only from a route name.
 // It sends no key other than the publishable key from the deployed app.
@@ -37,8 +37,6 @@ export interface AnonOptions {
   ledger?: Ledger;
   /** Most requests this section may attempt. Default: 60% of what the guard has left, at most 400. */
   maxRequests?: number;
-  /** Rows asked for per table, 1 to 3 (the guard's own ceiling). Default 3. */
-  sampleRows?: number;
   /** Also GET the Edge Functions and /api paths the code names. Default false. */
   endpoints?: boolean;
   /** Table names the owner knows about and the code does not spell out. */
@@ -51,8 +49,6 @@ export interface AnonOptions {
   guessTableNames?: readonly string[];
   /** Most tables asked about because the server suggested them in an error. Default 10. */
   maxHintFollowups?: number;
-  /** Most one-row requests spent per table on finding its size when the server does not count. Default 10. */
-  maxCountProbes?: number;
   now?: () => number;
   /** Test seam: the random part of the control request's table name. */
   nonce?: () => string;
@@ -99,15 +95,14 @@ export async function runAnon(opts: AnonOptions): Promise<AnonReport> {
   const nonce = opts.nonce ?? ((): string => randomBytes(4).toString("hex"));
   const startedAt = now();
   const cap = Math.max(1, opts.maxRequests ?? Math.min(400, Math.floor(guard.stats().remaining * 0.6)));
-  const sample = Math.min(3, Math.max(1, Math.floor(opts.sampleRows ?? 3)));
-  const maxProbes = Math.max(0, Math.min(30, Math.floor(opts.maxCountProbes ?? 10)));
+  const sample = 1;
   const f = createFetcher({ guard, recorder, maxRequests: cap });
   const rawKeys = handoff.supabase.flatMap((p) => p.keys.map((k) => k.value));
   const rowValues = new Set<string>();
   const notTested: string[] = [...inventory.notTested];
   const projects: ProjectReport[] = [];
   let aborted: { code: string; message: string } | undefined;
-  let complete = true;
+  let complete = inventory.complete;
 
   // --- what to ask for -----------------------------------------------------------------------------------------------
   const planned = plan(inventory, opts.extraTables ?? [], opts.endpoints === true, notTested);
@@ -323,8 +318,7 @@ export async function runAnon(opts: AnonOptions): Promise<AnonReport> {
     let classify: (a: Answer) => Classified;
     const profile: Record<string, string> = item.schema !== undefined && item.schema !== "public" ? { "Accept-Profile": item.schema } : {};
     if (kind === "table") {
-      // One row discovers columns and becomes part of the final sample. A second bounded
-      // request prefers newest rows or a random offset; the combined sensitivity window stays <= sample.
+      // The request is limited to one row. Do not request a second sample window.
       spec = { url: `${origin}/rest/v1/${encodeURIComponent(item.name)}?select=*&limit=1`, keyMode, extra: { Prefer: "count=estimated", ...profile } };
       classify = (a) => classifyRead("table", a);
     } else if (kind === "rpc") {
@@ -378,41 +372,9 @@ export async function runAnon(opts: AnonOptions): Promise<AnonReport> {
     if (cls.verdict === "READABLE" && cls.data !== undefined) {
       collectValues(cls.data, rowValues);
       columns = columnsOf(cls.data);
-      let sampleData: unknown = Array.isArray(cls.data) ? cls.data.slice(0, sample) : cls.data;
-      // Classify one bounded window only. Prefer newest rows when a timestamp exists; otherwise sample a random offset.
-      // The first response supplies column names and a count estimate. It is never unioned with the second window.
-      const orderCol = kind === "table" ? columns.find((c) => /^(?:created_at|updated_at|inserted_at|createdat|timestamp|date)$/i.test(c) && IDENT.test(c)) : undefined;
-      const sampleLimit = Math.max(0, sample - 1);
-      const initialTotal = parseContentRange(out.got.headers["content-range"])?.total;
-      if (kind === "table" && sampleLimit > 0 && f.remaining() > 0 && (initialTotal === null || initialTotal === undefined || initialTotal > 1)) {
-        const resampleUrl = new URL(spec.url);
-        if (orderCol !== undefined) {
-          resampleUrl.searchParams.set("order", `${orderCol}.desc`);
-        } else {
-          // Uniformly choose among valid offsets when count is available. Without it, use a bounded random offset.
-          const maxOffset = initialTotal !== null && initialTotal !== undefined
-            ? Math.max(0, Math.min(initialTotal - sampleLimit, 1_000_000))
-            : 100;
-          resampleUrl.searchParams.set("offset", String(maxOffset === 0 ? 0 : randomInt(0, maxOffset + 1)));
-        }
-        resampleUrl.searchParams.set("limit", String(sampleLimit));
-        const resampleStep = `${step}.sample`;
-        ids.push(resampleStep);
-        const resampleOut = await f.get(resampleUrl.toString().replace(/%2A/g, "*"), resampleStep, { headers: headersFor({ ...spec, method: "GET", body: undefined, extra: profile }, key) });
-        if (resampleOut.ok && (resampleOut.got.status === 200 || resampleOut.got.status === 206)) {
-          try {
-            const parsedSample: unknown = JSON.parse(resampleOut.got.body);
-            if (Array.isArray(parsedSample) && parsedSample.length > 0) {
-              const window = [...(Array.isArray(cls.data) ? cls.data.slice(0, 1) : []), ...parsedSample.slice(0, sampleLimit)];
-              const unique = window.filter((row, i) => window.findIndex((candidate) => JSON.stringify(candidate) === JSON.stringify(row)) === i);
-              collectValues(parsedSample.slice(0, sampleLimit), rowValues);
-              sampleData = unique.slice(0, sample);
-            }
-          } catch { /* keep the initial bounded window */ }
-        }
-      }
+      const sampleData: unknown = Array.isArray(cls.data) ? cls.data.slice(0, sample) : cls.data;
       sensitivity = classifySensitivity(sampleData, item.name);
-      if (kind === "table") count = await countRows(spec, out.got, cls.returned ?? 0, columns, key, step, ids, 1);
+      if (kind === "table") count = countRows(out.got, cls.returned ?? 0, 1);
     }
     const reproduction = buildReproduction(spec, { verdict: cls.verdict, outcome: cls.outcome, httpStatus: out.got.status, returned: cls.returned, count, code: cls.code, noun });
     return {
@@ -484,51 +446,14 @@ export async function runAnon(opts: AnonOptions): Promise<AnonReport> {
     };
   }
 
-  /**
-   * How many rows a stranger could read. First choice is the Content-Range total that `Prefer: count=estimated` asks for
-   * (exact up to the server's max-rows, a planner estimate beyond it, so the database never counts a huge table).
-   * If the server ignored the header, page one row at a time, doubling and then halving, within `maxCountProbes` requests.
-   */
-  async function countRows(spec: RequestSpec, got: Got, returned: number, columns: string[], key: string, step: string, ids: string[], requestedLimit: number): Promise<CountEstimate | undefined> {
+  /** Uses the server's count header only. Without one, the one-row sample is a lower bound. */
+  function countRows(got: Got, returned: number, requestedLimit: number): CountEstimate | undefined {
     const range = parseContentRange(got.headers["content-range"]);
     if (range?.total !== null && range?.total !== undefined) return { value: Math.max(range.total, returned), basis: "header", lowerBound: false };
     if (returned < requestedLimit) return { value: returned, basis: "sample", lowerBound: false };
-    if (maxProbes === 0) return { value: returned, basis: "pagination", lowerBound: true };
-
-    const column = columns.find((c) => IDENT.test(c)) ?? "*";
-    const url = new URL(spec.url);
-    const exists = async (offset: number, n: number): Promise<boolean | null> => {
-      if (f.remaining() <= 0) return null;
-      url.searchParams.set("select", column);
-      url.searchParams.set("limit", "1");
-      url.searchParams.set("offset", String(offset));
-      const id = `${step}.c${n}`;
-      ids.push(id);
-      const extra = { ...spec.extra };
-      delete (extra as Record<string, string>)["Prefer"];
-      const o = await f.get(url.toString().replace(/%2A/g, "*"), id, { headers: headersFor({ ...spec, extra }, key) });
-      if (!o.ok || (o.got.status !== 200 && o.got.status !== 206)) return null;
-      try {
-        const body: unknown = JSON.parse(o.got.body);
-        return Array.isArray(body) && body.length > 0;
-      } catch {
-        return null;
-      }
-    };
-
-    let lo = returned; // rows 0..lo-1 exist
-    let hi = Number.POSITIVE_INFINITY; // row `hi` does not exist
-    let probes = 0;
-    while (lo < hi && probes < maxProbes) {
-      const at = hi === Number.POSITIVE_INFINITY ? lo * 2 - 1 : Math.floor((lo + hi) / 2);
-      probes++;
-      const yes = await exists(at, probes);
-      if (yes === null) break;
-      if (yes) lo = at + 1;
-      else hi = at;
-    }
-    return { value: lo, basis: "pagination", lowerBound: lo < hi };
+    return { value: returned, basis: "pagination", lowerBound: true };
   }
+
 }
 
 function hasPgGraphqlRoute(inv: Inventory): boolean {
@@ -612,5 +537,5 @@ function standingLimits(inv: Inventory, h: Handoff, endpoints: boolean, guess: b
     notTested.push("Next.js Server Actions remain untested. Their POST payloads and server-side effects cannot be established safely from client bundles; static server-source analysis is the supported evidence path.");
   }
   if (guess !== true) notTested.push("Only tables the code names (or --table gives) were asked about. A table the code never mentions is not found unless the server suggested it in an error; --guess-tables also tries common names.");
-  notTested.push("A table that answers 200 with no rows may be empty or may be protected by row level security; a stranger cannot tell which. Sensitivity grading uses one sample window of at most three rows. For known tables, the discoveryCoverage fields report how many were actually reached.");
+  notTested.push("A table that answers 200 with no rows may be empty or may be protected by row level security; a stranger cannot tell which. Sensitivity grading uses at most one returned row per request. For known tables, the discoveryCoverage fields report how many were actually reached.");
 }

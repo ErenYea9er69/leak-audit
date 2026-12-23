@@ -113,14 +113,14 @@ export async function runStorage(opts: StorageOptions): Promise<StorageReport> {
           notTested.push(`Storage probe for bucket "${target.bucket}" skipped: request budget exhausted.`);
           continue;
         }
-        // Bucket listing probe via guard-approved read-only POST /storage/v1/object/list/<bucket> (limit <= 3)
+        // Bucket listing probe via guard-approved read-only POST /storage/v1/object/list/<bucket> (limit 1)
         if (opts.guard.stats().remaining > 0) {
           const listUrl = `${origin}/storage/v1/object/list/${encodeURIComponent(target.bucket)}`;
           const listStep = `stg.list.${++seq}`;
           const listOut = await f.request(listUrl, listStep, {
             method: "POST",
             headers: { ...headers, "content-type": "application/json" },
-            body: JSON.stringify({ prefix: "", limit: 3, offset: 0 }),
+            body: JSON.stringify({ prefix: "", limit: 1, offset: 0 }),
           });
           if (listOut.ok) {
             let count = 0;

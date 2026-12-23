@@ -25,15 +25,15 @@ function intFlag(name: string, v: string | undefined, min: number, max: number):
   return Number(v);
 }
 
-export const ANON_USAGE = `  stranger-test anon <scope.json> <https-url> [--max-requests N] [--recon-requests N] [--sample-rows 1-3]
+export const ANON_USAGE = `  stranger-test anon <scope.json> <https-url> [--max-requests N] [--recon-requests N]
                                               [--table <name>]... [--guess-tables] [--endpoints]
                                               [--sql <file-or-dir>]... [--catalog <json>]
                                               [--no-exposure] [--no-source-maps]
                                               [--out <file>] [--inventory-out <file>]`;
 
 export const ANON_DESCRIPTION = `anon      Run recon, then ask each backend table and function the app's code names for its data the way a stranger would:
-          the publishable key and no session. PostgREST table reads are GET, limit 3; detected Supabase pg_graphql uses a
-          tightly bounded POST selecting __typename only. RPC POST runs only when the owner scope allowlists the name and
+          the publishable key and no session. PostgREST table reads are GET, limit 1; detected Supabase pg_graphql uses a
+          bounded POST selecting __typename only, with a limit of 1. RPC POST runs only when the owner scope allowlists the name and
           SQL/catalog evidence proves STABLE or IMMUTABLE plus a set-returning function. Server Actions remain untested.
           Reports per-resource evidence, never row values, and a curl reproduction. A rejected key stops the run.
           --table adds a known table; --guess-tables tries a bounded list of common names. --endpoints opts into app/Edge
@@ -84,7 +84,7 @@ export async function anonCommand(scope: Scope, scopePath: string, guard: Guard,
     throw new UsageError(`anon needs a valid https URL, got: ${JSON.stringify(url.slice(0, 100))}`);
   }
   const recon: { maxRequests?: number; skipExposure?: boolean; skipSourceMaps?: boolean } = {};
-  const anon: { maxRequests?: number; sampleRows?: number; endpoints?: boolean; guessTables?: boolean; extraTables: string[]; safePostRpcs?: string[] } = { extraTables: [] };
+  const anon: { maxRequests?: number; endpoints?: boolean; guessTables?: boolean; extraTables: string[]; safePostRpcs?: string[] } = { extraTables: [] };
   const sqlPaths: string[] = [];
   let catalogPath: string | undefined;
   let outPath = `${resolve(scopePath)}.anon.json`;
@@ -97,7 +97,6 @@ export async function anonCommand(scope: Scope, scopePath: string, guard: Guard,
     else if (f === "--no-source-maps") recon.skipSourceMaps = true;
     else if (f === "--max-requests") anon.maxRequests = intFlag(f, flags[++i], 1, 2000);
     else if (f === "--recon-requests") recon.maxRequests = intFlag(f, flags[++i], 1, 2000);
-    else if (f === "--sample-rows") anon.sampleRows = intFlag(f, flags[++i], 1, 3);
     else if (f === "--sql") {
       const v = flags[++i];
       if (v === undefined || v === "") throw new UsageError("--sql needs a file or directory");

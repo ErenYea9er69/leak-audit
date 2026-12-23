@@ -162,9 +162,17 @@ async function run(argv: string[]): Promise<number> {
     return ExitCode.OK;
   }
   if (cmd !== "init" && cmd !== "quick" && cmd !== "validate" && cmd !== "check" && cmd !== "verify" && cmd !== "purge" && cmd !== "recon" && cmd !== "anon" && cmd !== "isolate" && cmd !== "internals" && cmd !== "storage" && cmd !== "secrets" && cmd !== "auth" && cmd !== "report" && cmd !== "fix" && cmd !== "retest" && cmd !== "sarif" && cmd !== "mass-assignment" && cmd !== "web") throw new UsageError(`unknown command: ${cmd}`);
-  if (scopePath === undefined) throw new UsageError(cmd === "init" || cmd === "quick" ? `${cmd} needs <https-url>` : `${cmd} needs a scope file`);
+  if (scopePath === undefined) {
+    if (cmd === "init") throw new UsageError("init needs <https-url>");
+    if (cmd === "quick") throw new UsageError("quick needs <scope.json> <https-url>");
+    throw new UsageError(`${cmd} needs a scope file`);
+  }
 
-  if (cmd === "quick") return quickCommand(scopePath, rest, out);
+  if (cmd === "quick") {
+    const [targetUrl, ...quickArgs] = rest;
+    if (targetUrl === undefined || targetUrl.startsWith("--")) throw new UsageError("quick needs <scope.json> <https-url>");
+    return quickCommand(scopePath, targetUrl, quickArgs, out);
+  }
 
   if (cmd === "init") {
     let targetHost: string;

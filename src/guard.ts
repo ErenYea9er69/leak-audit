@@ -17,6 +17,7 @@ import { classifyKey } from "./recon/keys.js";
 import { isPublicAddress, resolveAll } from "./resolve.js";
 import { assertValidated, assertWindowOpen, engagementId, scopeSource, type Scope } from "./scope.js";
 import { VERSION } from "./version.js";
+import { MAX_RESPONSE_ROW_LIMIT } from "./limits.js";
 
 const READ_METHODS = new Set(["GET", "HEAD", "OPTIONS"]);
 const WRITE_METHODS = new Set(["POST", "PUT", "PATCH", "DELETE"]);
@@ -42,7 +43,7 @@ const HEADER_VALUE_BAD_RE = /[\u0000-\u0008\u000a-\u001f\u007f]/;
 const MAX_HEADERS = 30;
 const MAX_HEADER_VALUE = 8192;
 const MAX_BODY_BYTES = 64 * 1024;
-const MAX_LIMIT = 3;
+const MAX_LIMIT = MAX_RESPONSE_ROW_LIMIT;
 // The ledger refuses a URL longer than 8192 characters after masking. A request that long would be sent and its answer then
 // dropped as unrecordable, so it is refused here, before it costs anything. Nothing this tool asks for comes close.
 const MAX_URL_CHARS = 4096;
@@ -295,7 +296,7 @@ export function createGuard(scope: Scope, opts: GuardOptions = {}): Guard {
     }
 
     // 2. pg_graphql query. The body must match the runner shape exactly: one Collection, a literal
-    // first/last limit <= 3, and __typename only. It cannot select user columns or pass variables.
+    // first/last limit 1, and __typename only. It cannot select user columns or pass variables.
     if (u.pathname === "/graphql/v1") {
       if (Object.keys(obj).some((k) => !["query", "operationName", "variables"].includes(k))) return false;
       if (obj["operationName"] !== undefined && (typeof obj["operationName"] !== "string" || obj["operationName"].length > 80)) return false;
@@ -305,7 +306,7 @@ export function createGuard(scope: Scope, opts: GuardOptions = {}): Guard {
       // Accept only the exact shape emitted by the runner. A generic bounded GraphQL query
       // could still select email, billing or other sensitive fields from three rows.
       const stripped = q.replace(/#[^\n]*/g, " ").trim();
-      const safeQuery = /^(?:query\s*)?\{\s*[A-Za-z_][A-Za-z0-9_]*Collection\s*\(\s*(?:first|last)\s*:\s*[1-3]\s*\)\s*\{\s*edges\s*\{\s*node\s*\{\s*__typename\s*\}\s*\}\s*\}\s*\}$/;
+      const safeQuery = /^(?:query\s*)?\{\s*[A-Za-z_][A-Za-z0-9_]*Collection\s*\(\s*(?:first|last)\s*:\s*1\s*\)\s*\{\s*edges\s*\{\s*node\s*\{\s*__typename\s*\}\s*\}\s*\}\s*\}$/;
       if (!safeQuery.test(stripped)) return false;
       return true;
     }

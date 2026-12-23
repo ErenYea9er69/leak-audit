@@ -1,2 +1,0 @@
-export const SUPABASE_URL = "https://strangertestlabprojx.supabase.co";
-export const SUPABASE_ANON_KEY = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InN0cmFuZ2VydGVzdGxhYnByb2p4Iiwicm9sZSI6ImFub24iLCJpYXQiOjE3MDAwMDAwMDAsImV4cCI6MjAwMDAwMDAwMH0.Eh4qvSieGgBBS3NtFy_XVNJcajCw1oYaHrJZLTK1bu4";

@@ -118,12 +118,15 @@ export function runInternals(opts: InternalsOptions): InternalsReport {
   let effectiveRls = sql.rlsCoverage;
   let effectiveViews = sql.views;
   let effectiveFunctions = sql.functions;
+  let effectiveGrants = sql.grants;
   if (opts.liveCatalog !== undefined) {
     const cat = analyzeLiveCatalog(opts.liveCatalog, opts.exposedSchemas ?? ["public"]);
     findings.push(...cat.findings);
     effectiveRls = [...effectiveRls, ...cat.rlsCoverage];
     effectiveViews = [...effectiveViews, ...cat.views];
     effectiveFunctions = [...effectiveFunctions, ...cat.functions];
+    effectiveGrants = [...effectiveGrants, ...cat.grants];
+    notTested.push(...cat.notTested);
     if (opts.liveCatalog.capturedAt === undefined || opts.liveCatalog.database === undefined || opts.liveCatalog.serverVersion === undefined) {
       notTested.push("The supplied live catalog snapshot lacks one or more capture metadata fields (capturedAt, database, serverVersion); its source and freshness cannot be checked from the file.");
     }
@@ -185,7 +188,7 @@ export function runInternals(opts: InternalsOptions): InternalsReport {
       tablesScanned: effectiveRls.length,
       tablesWithoutRls: effectiveRls.filter((t) => !t.rlsEnabled).length,
       tablesMissingPolicies: effectiveRls.filter((t) => t.rlsEnabled && t.missingOperations.length > 0).length,
-      viewsMissingSecurityInvoker: effectiveViews.filter((v) => !v.materialized && !v.securityInvoker && !v.revokedFromPublicApi).length,
+      viewsMissingSecurityInvoker: effectiveViews.filter((v) => !v.materialized && !v.securityInvoker && !v.revokedFromPublicApi && v.dataApiSelectable !== false).length,
       exposedMaterializedViews: effectiveViews.filter((v) => v.materialized && !v.revokedFromPublicApi).length,
       definerFunctionsUnpinned: effectiveFunctions.filter((f) => f.securityDefiner && !f.searchPathPinned).length,
       uncheckedSecretKeyPaths: secrets.entries.filter((e) => !e.hasAuthzCheck || e.kind === "sb_secret_literal").length,
@@ -193,7 +196,7 @@ export function runInternals(opts: InternalsOptions): InternalsReport {
     rlsCoverage: effectiveRls,
     views: effectiveViews,
     functions: effectiveFunctions,
-    grants: sql.grants,
+    grants: effectiveGrants,
     secretKeyPaths: secrets.entries,
     anonCrossRef,
     findings,

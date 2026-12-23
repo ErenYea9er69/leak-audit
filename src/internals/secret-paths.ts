@@ -4,9 +4,9 @@ import type { InternalsFinding, SecretKeyPathEntry, SourceFileInput } from "./ty
 // without an explicit authorization check in the same file. Never stores raw secret values.
 
 const SECRET_PATTERNS: readonly { re: RegExp; kind: SecretKeyPathEntry["kind"]; label: string }[] = [
-  { re: /\bSUPABASE_SERVICE_ROLE_KEY\b|\bSERVICE_ROLE_KEY\b/g, kind: "service_role_env", label: "service_role env var reference" },
+  { re: /\bSUPABASE_SECRET_KEYS?\b/g, kind: "supabase_secret_env", label: "Supabase secret key environment variable reference" },
+  { re: /\bSUPABASE_SERVICE_ROLE_KEY\b|\bSERVICE_ROLE_KEY\b/g, kind: "service_role_env", label: "legacy service_role environment variable reference" },
   { re: /sb_secret_[A-Za-z0-9_-]{8,}/g, kind: "sb_secret_literal", label: "hardcoded sb_secret_ key" },
-  { re: /["']service_role["']/g, kind: "service_role_literal", label: "service_role literal reference" },
   { re: /\bcreateClient\s*\([^)]{0,400}(?:service|admin|secret)/gi, kind: "admin_client", label: "admin/service createClient() call" },
 ];
 
@@ -70,9 +70,9 @@ export function auditSecretKeyPaths(files: readonly SourceFileInput[]): {
             category: "secret_key_path",
             severity: "high",
             code: "service_role_without_authz",
-            title: "Privileged service_role path without explicit authorization check",
+            title: "Privileged Supabase key path without explicit authorization check",
             object: file.name,
-            detail: `Detected ${pat.label} without a recognized auth/role check in the same file.`,
+            detail: `Detected ${pat.label} without a recognized auth/role check in the same file. This source-level heuristic does not prove that the path is remotely reachable.`,
             file: file.name,
             line,
             remediation: "Verify the caller's session and authorization before executing service_role operations.",
