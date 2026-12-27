@@ -1,6 +1,11 @@
+import type { AiReport } from "../ai/types.js";
 import type { AnonReport } from "../anon/types.js";
 import type { AuthReport } from "../auth/types.js";
+import type { DepsReport } from "../deps/types.js";
+import type { DnsReport } from "../dns/types.js";
+import type { EgressReport } from "../egress/types.js";
 import { RedactionError } from "../errors.js";
+import type { WebFinding } from "../web/checks.js";
 import type { InternalsReport } from "../internals/types.js";
 import type { IsolationReport } from "../isolation/types.js";
 import type { MassAssignmentReport } from "../mass-assignment/types.js";
@@ -25,6 +30,11 @@ export interface ReportOptions {
   storage?: StorageReport;
   secrets?: SecretsReport;
   auth?: AuthReport;
+  web?: { findings: WebFinding[]; notTested?: string[] };
+  deps?: DepsReport;
+  dns?: DnsReport;
+  ai?: AiReport;
+  egress?: EgressReport;
   now?: () => number;
 }
 
@@ -302,6 +312,111 @@ export function buildAuditReport(opts: ReportOptions): AuditReport {
     notTested.push(...opts.auth.notTested);
   }
 
+  // Web posture findings (merged into unified report)
+  if (opts.web !== undefined) {
+    for (const f of opts.web.findings) {
+      push({
+        phase: "web",
+        title: f.title,
+        object: f.object,
+        grade: f.grade,
+        severity: f.severity,
+        cwe: cweForPhaseCode("web", f.code),
+        authRequired: "none",
+        exposure: "public",
+        dataSensitivity: f.severity === "high" ? "high" : f.severity === "medium" ? "medium" : "low",
+        impact: f.evidence,
+        correlationIds: [],
+        remediation: f.remediation,
+      });
+    }
+    if (opts.web.notTested) notTested.push(...opts.web.notTested);
+  }
+
+  // Dependencies / supply chain
+  if (opts.deps !== undefined) {
+    for (const f of opts.deps.findings) {
+      push({
+        phase: "deps",
+        title: f.title,
+        object: f.object,
+        grade: f.grade,
+        severity: f.severity,
+        cwe: f.cwe,
+        authRequired: "unknown",
+        exposure: "repo",
+        dataSensitivity: f.severity === "critical" || f.severity === "high" ? "high" : "medium",
+        impact: f.detail,
+        correlationIds: [],
+        remediation: f.remediation,
+      });
+    }
+    notTested.push(...opts.deps.notTested);
+  }
+
+  // DNS / TLS / mail auth
+  if (opts.dns !== undefined) {
+    for (const f of opts.dns.findings) {
+      push({
+        phase: "dns",
+        title: f.title,
+        object: f.object,
+        grade: f.grade,
+        severity: f.severity,
+        cwe: f.cwe,
+        authRequired: "none",
+        exposure: "public",
+        dataSensitivity: f.severity === "high" ? "medium" : "low",
+        impact: f.detail,
+        correlationIds: [],
+        remediation: f.remediation,
+      });
+    }
+    notTested.push(...opts.dns.notTested);
+  }
+
+  // AI & MCP
+  if (opts.ai !== undefined) {
+    for (const f of opts.ai.findings) {
+      push({
+        phase: "ai",
+        title: `[${f.owasp}] ${f.title}`,
+        object: f.object,
+        grade: f.grade,
+        severity: f.severity,
+        cwe: f.cwe,
+        authRequired: "none",
+        exposure: "public",
+        dataSensitivity: f.severity === "critical" || f.severity === "high" ? "high" : "medium",
+        impact: f.detail,
+        correlationIds: [],
+        remediation: f.remediation,
+      });
+    }
+    notTested.push(...opts.ai.notTested);
+  }
+
+  // Third-party data egress & OAuth scopes
+  if (opts.egress !== undefined) {
+    for (const f of opts.egress.findings) {
+      push({
+        phase: "egress",
+        title: f.title,
+        object: f.object,
+        grade: f.grade,
+        severity: f.severity,
+        cwe: f.cwe,
+        authRequired: "unknown",
+        exposure: "public",
+        dataSensitivity: f.severity === "critical" || f.severity === "high" ? "high" : "medium",
+        impact: f.detail,
+        correlationIds: [],
+        remediation: f.remediation,
+      });
+    }
+    notTested.push(...opts.egress.notTested);
+  }
+
   // Sort by severity desc, then grade
   const gradeRank: Record<EvidenceGrade, number> = { PROVEN: 0, TRACED: 1, LEAD: 2, UNVERIFIED: 3 };
   findings.sort((a, b) => severityRank(b.severity) - severityRank(a.severity) || gradeRank[a.grade] - gradeRank[b.grade]);
@@ -356,6 +471,11 @@ export function buildAuditReport(opts: ReportOptions): AuditReport {
   if (opts.storage !== undefined) phasesRun.push("storage");
   if (opts.secrets !== undefined) phasesRun.push("secrets");
   if (opts.auth !== undefined) phasesRun.push("auth");
+  if (opts.web !== undefined) phasesRun.push("web");
+  if (opts.deps !== undefined) phasesRun.push("deps");
+  if (opts.dns !== undefined) phasesRun.push("dns");
+  if (opts.ai !== undefined) phasesRun.push("ai");
+  if (opts.egress !== undefined) phasesRun.push("egress");
 
   const report: AuditReport = {
     schema: 1,

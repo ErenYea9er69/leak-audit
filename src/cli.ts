@@ -21,6 +21,10 @@ import { fixCommand, retestCommand, sarifCommand, FIX_DESCRIPTION, FIX_USAGE } f
 import { massAssignmentCommand, MASS_ASSIGNMENT_DESCRIPTION, MASS_ASSIGNMENT_USAGE } from "./mass-assignment/command.js";
 import { ReconAbort } from "./recon/fetcher.js";
 import { webCommand, WEB_DESCRIPTION, WEB_USAGE } from "./web/command.js";
+import { depsCommand, DEPS_DESCRIPTION, DEPS_USAGE } from "./deps/command.js";
+import { dnsCommand, DNS_DESCRIPTION, DNS_USAGE } from "./dns/command.js";
+import { aiCommand, AI_DESCRIPTION, AI_USAGE } from "./ai/command.js";
+import { egressCommand, EGRESS_DESCRIPTION, EGRESS_USAGE } from "./egress/command.js";
 import { summarize, writeInventoryFile } from "./recon/inventory.js";
 import { runRecon } from "./recon/recon.js";
 import { assertWindowOpen, engagementId, loadScope, parseScope, type Scope } from "./scope.js";
@@ -38,6 +42,10 @@ Usage:
   stranger-test recon <scope.json> <https-url> [--max-requests N] [--max-scripts N] [--max-maps N]
                                                [--no-exposure] [--no-source-maps] [--out <file>]
   ${WEB_USAGE}
+${DEPS_USAGE}
+${DNS_USAGE}
+${AI_USAGE}
+${EGRESS_USAGE}
 ${ANON_USAGE}
 ${ISOLATE_USAGE}
 ${INTERNALS_USAGE}
@@ -62,6 +70,10 @@ recon     Read the target the way a stranger's browser would and write an invent
           Every request goes through the guard and the ledger. The inventory is written redacted to <scope>.inventory.json
           (or --out). Uses at most 40% of the remaining request budget, 300 at most, unless --max-requests says otherwise.
 ${WEB_DESCRIPTION}
+${DEPS_DESCRIPTION}
+${DNS_DESCRIPTION}
+${AI_DESCRIPTION}
+${EGRESS_DESCRIPTION}
 ${ANON_DESCRIPTION}
 ${ISOLATE_DESCRIPTION}
 ${INTERNALS_DESCRIPTION}
@@ -161,7 +173,7 @@ async function run(argv: string[]): Promise<number> {
     out(VERSION);
     return ExitCode.OK;
   }
-  if (cmd !== "init" && cmd !== "quick" && cmd !== "validate" && cmd !== "check" && cmd !== "verify" && cmd !== "purge" && cmd !== "recon" && cmd !== "anon" && cmd !== "isolate" && cmd !== "internals" && cmd !== "storage" && cmd !== "secrets" && cmd !== "auth" && cmd !== "report" && cmd !== "fix" && cmd !== "retest" && cmd !== "sarif" && cmd !== "mass-assignment" && cmd !== "web") throw new UsageError(`unknown command: ${cmd}`);
+  if (cmd !== "init" && cmd !== "quick" && cmd !== "validate" && cmd !== "check" && cmd !== "verify" && cmd !== "purge" && cmd !== "recon" && cmd !== "anon" && cmd !== "isolate" && cmd !== "internals" && cmd !== "storage" && cmd !== "secrets" && cmd !== "auth" && cmd !== "report" && cmd !== "fix" && cmd !== "retest" && cmd !== "sarif" && cmd !== "mass-assignment" && cmd !== "web" && cmd !== "deps" && cmd !== "dns" && cmd !== "ai" && cmd !== "egress") throw new UsageError(`unknown command: ${cmd}`);
   if (scopePath === undefined) {
     if (cmd === "init") throw new UsageError("init needs <https-url>");
     if (cmd === "quick") throw new UsageError("quick needs <scope.json> <https-url>");
@@ -340,6 +352,22 @@ async function run(argv: string[]): Promise<number> {
   }
   if (cmd === "report") {
     return reportCommand(loadScope(scopePath), scopePath, rest);
+  }
+  if (cmd === "deps") {
+    loadScope(scopePath);
+    return depsCommand(scopePath, rest, out);
+  }
+  if (cmd === "dns") {
+    loadScope(scopePath);
+    return dnsCommand(scopePath, rest, out);
+  }
+  if (cmd === "ai") {
+    loadScope(scopePath);
+    return aiCommand(scopePath, rest, out);
+  }
+  if (cmd === "egress") {
+    loadScope(scopePath);
+    return egressCommand(scopePath, rest, out);
   }
 
   const scope = loadScope(scopePath);

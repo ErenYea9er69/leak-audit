@@ -7,7 +7,7 @@ export type ReportSeverity = "critical" | "high" | "medium" | "low" | "info";
 
 export interface ReportFinding {
   id: string;
-  phase: "recon" | "anon" | "isolation" | "mass_assignment" | "internals" | "storage" | "secrets" | "auth";
+  phase: "recon" | "anon" | "isolation" | "mass_assignment" | "internals" | "storage" | "secrets" | "auth" | "web" | "deps" | "dns" | "ai" | "egress";
   title: string;
   object: string;
   grade: EvidenceGrade;

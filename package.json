@@ -17,8 +17,7 @@
     "dist/src/",
     "README.md",
     "app-target.md",
-    "AUDIT.md",
-    "PLAN.md",
+    "security-coverage-plan.md",
     "CANT.md"
   ],
   "scripts": {
@@ -31,6 +30,7 @@
     "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@electric-sql/pglite": "0.6.4",
     "@types/node": "^22.20.8",
     "@types/pg": "^8.11.10",
     "pg": "^8.13.0",

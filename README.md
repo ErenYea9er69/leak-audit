@@ -15,7 +15,7 @@ npm ci
 npm test
 ```
 
-The test suite contains pure contract checks only. It does not start a fake HTTP server, simulate a Supabase response, or generate a scanner finding. A successful local test run proves build and local logic only. It does not prove a target is secure.
+The test suite runs local contract checks and executes the live catalog query against a disposable embedded PostgreSQL database. It does not scan a target, simulate an HTTP response, or generate a target finding. A successful local test run proves build and local logic only. It does not prove a target is secure.
 
 ## Quick Supabase read check
 
@@ -38,4 +38,4 @@ The `STOP` file next to the scope file stops further requests. Keep scope, key m
 
 ## Evidence status
 
-See `AUDIT.md`, `PLAN.md`, and `CANT.md`. A check that needs a target, a second account, GitHub access, an AI/MCP rig, or a payment test account stays blocked until its real inputs and authorization exist. No blocked check is counted as a pass.
+See `app-target.md`, `security-coverage-plan.md`, and `CANT.md`. A check that needs a target, a second account, GitHub access, an AI/MCP rig, or a payment test account stays blocked until its real inputs and authorization exist. No blocked check is counted as a pass.

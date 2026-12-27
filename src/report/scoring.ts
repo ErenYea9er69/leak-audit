@@ -76,6 +76,40 @@ export function cweForPhaseCode(phase: ReportFinding["phase"], code: string): st
     if (code.includes("rate_limit")) return "CWE-307";
     return "CWE-862";
   }
+  if (phase === "web") {
+    if (code.includes("cors")) return "CWE-942";
+    if (code.includes("hsts")) return "CWE-319";
+    if (code.includes("frame")) return "CWE-1021";
+    if (code.includes("csp")) return "CWE-693";
+    return "CWE-16";
+  }
+  if (phase === "deps") {
+    if (code.includes("script")) return "CWE-506";
+    if (code.includes("action")) return "CWE-829";
+    if (code.includes("permission")) return "CWE-250";
+    if (code.includes("middleware")) return "CWE-862";
+    return "CWE-1395";
+  }
+  if (phase === "dns") {
+    if (code.includes("spf") || code.includes("dmarc")) return "CWE-290";
+    if (code.includes("cname")) return "CWE-350";
+    if (code.includes("tls_expired") || code.includes("tls_expiring")) return "CWE-298";
+    if (code.includes("tls_weak")) return "CWE-327";
+    return "CWE-295";
+  }
+  if (phase === "ai") {
+    if (code.includes("html")) return "CWE-79";
+    if (code.includes("poison")) return "CWE-74";
+    if (code.includes("dcr")) return "CWE-287";
+    if (code.includes("quota")) return "CWE-770";
+    return "CWE-306";
+  }
+  if (phase === "egress") {
+    if (code.includes("pii")) return "CWE-359";
+    if (code.includes("scope")) return "CWE-250";
+    if (code.includes("stale")) return "CWE-269";
+    return "CWE-200";
+  }
   return "CWE-200";
 }
 

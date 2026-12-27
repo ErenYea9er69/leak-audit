@@ -1,8 +1,13 @@
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
+import type { AiReport } from "../ai/types.js";
 import type { AnonReport } from "../anon/types.js";
 import type { AuthReport } from "../auth/types.js";
+import type { DepsReport } from "../deps/types.js";
+import type { DnsReport } from "../dns/types.js";
+import type { EgressReport } from "../egress/types.js";
 import { ExitCode, UsageError } from "../errors.js";
+import type { WebFinding } from "../web/checks.js";
 import type { InternalsReport } from "../internals/types.js";
 import type { IsolationReport } from "../isolation/types.js";
 import type { MassAssignmentReport } from "../mass-assignment/types.js";
@@ -18,6 +23,7 @@ const out = (line: string): void => void process.stdout.write(`${line}\n`);
 
 export const REPORT_USAGE = `  stranger-test report <scope.json> [--inventory <f>] [--anon <f>] [--isolation <f>] [--mass-assignment <f>]
                                     [--internals <f>] [--storage <f>] [--secrets <f>] [--auth <f>]
+                                    [--web <f>] [--deps <f>] [--dns <f>] [--ai <f>] [--egress <f>]
                                     [--format json|md|html] [--out <file>]`;
 
 export const REPORT_DESCRIPTION = `report    Phase 11 unified audit report: grades evidence (PROVEN/TRACED/LEAD/UNVERIFIED), scores severity
@@ -44,7 +50,7 @@ export async function reportCommand(
 
   for (let i = 0; i < args.length; i++) {
     const f = args[i]!;
-    if (["--inventory", "--anon", "--isolation", "--mass-assignment", "--internals", "--storage", "--secrets", "--auth"].includes(f)) {
+    if (["--inventory", "--anon", "--isolation", "--mass-assignment", "--internals", "--storage", "--secrets", "--auth", "--web", "--deps", "--dns", "--ai", "--egress"].includes(f)) {
       const v = args[++i];
       if (v === undefined || v === "") throw new UsageError(`${f} needs a file name`);
       paths[f.slice(2)] = v;
@@ -71,6 +77,11 @@ export async function reportCommand(
     ...(paths["storage"] ? { storage: readJson<StorageReport>(paths["storage"], "storage report") } : {}),
     ...(paths["secrets"] ? { secrets: readJson<SecretsReport>(paths["secrets"], "secrets report") } : {}),
     ...(paths["auth"] ? { auth: readJson<AuthReport>(paths["auth"], "auth report") } : {}),
+    ...(paths["web"] ? { web: readJson<{ findings: WebFinding[]; notTested?: string[] }>(paths["web"], "web report") } : {}),
+    ...(paths["deps"] ? { deps: readJson<DepsReport>(paths["deps"], "deps report") } : {}),
+    ...(paths["dns"] ? { dns: readJson<DnsReport>(paths["dns"], "dns report") } : {}),
+    ...(paths["ai"] ? { ai: readJson<AiReport>(paths["ai"], "ai report") } : {}),
+    ...(paths["egress"] ? { egress: readJson<EgressReport>(paths["egress"], "egress report") } : {}),
   });
 
   const target = outPath ?? `${resolve(scopePath)}.report.${format}`;

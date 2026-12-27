@@ -22,6 +22,14 @@ const RULES: readonly PatternRule[] = [
     { provider: "stripe", kind: "stripe_secret_key_test", classification: "secret", severity: "medium", re: /(?<![A-Za-z0-9_])(?:sk_test_|rk_test_)[A-Za-z0-9]{16,}/g },
     { provider: "openai", kind: "openai_api_key", classification: "secret", severity: "critical", re: /(?<![A-Za-z0-9_-])sk-(?:proj-|svcacct-)?[A-Za-z0-9_-]{24,}/g },
     { provider: "anthropic", kind: "anthropic_api_key", classification: "secret", severity: "critical", re: /(?<![A-Za-z0-9_-])sk-ant-[A-Za-z0-9_-]{20,}/g },
+    { provider: "openrouter", kind: "openrouter_api_key", classification: "secret", severity: "critical", re: /(?<![A-Za-z0-9_-])sk-or-v1-[A-Za-z0-9]{32,}/g },
+    { provider: "groq", kind: "groq_api_key", classification: "secret", severity: "critical", re: /(?<![A-Za-z0-9_-])gsk_[A-Za-z0-9]{24,}/g },
+    { provider: "huggingface", kind: "huggingface_token", classification: "secret", severity: "high", re: /(?<![A-Za-z0-9_-])hf_[A-Za-z0-9]{24,}/g },
+    { provider: "pinecone", kind: "pinecone_api_key", classification: "secret", severity: "high", re: /(?<![A-Za-z0-9_-])pcsk_[A-Za-z0-9_-]{24,}/g },
+    // Google API keys can be spendable if Gemini/Generative Language API is enabled on the project (judge by capability, not prefix).
+    { provider: "google", kind: "google_api_key_check_gemini_capability", classification: "secret", severity: "medium", re: /(?<![A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35}(?![A-Za-z0-9_-])/g },
+    { provider: "litellm", kind: "litellm_gateway_key", classification: "secret", severity: "critical", re: /(?:LITELLM_MASTER_KEY|LITELLM_API_KEY|OPENAI_GATEWAY_KEY|AI_GATEWAY_API_KEY)\s*[:=]\s*["']?([A-Za-z0-9_-]{16,})["']?/gi },
+    { provider: "deepseek", kind: "deepseek_api_key", classification: "secret", severity: "critical", re: /DEEPSEEK_API_KEY\s*[:=]\s*["']?(sk-[A-Za-z0-9_-]{20,})["']?/gi },
     { provider: "aws", kind: "aws_access_key_id", classification: "secret", severity: "critical", re: /(?<![A-Z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?![A-Z0-9])/g },
     { provider: "github", kind: "github_token", classification: "secret", severity: "critical", re: /(?<![A-Za-z0-9_])(?:ghp_|gho_|ghs_|ghu_|github_pat_)[A-Za-z0-9_]{20,}/g },
     { provider: "slack", kind: "slack_token", classification: "secret", severity: "high", re: /(?<![A-Za-z0-9-])xox[baprs]-[A-Za-z0-9-]{20,}/g },
@@ -59,9 +67,9 @@ export function scanTextForSecrets(
   for (const rule of RULES) {
     rule.re.lastIndex = 0;
     for (let m = rule.re.exec(content); m !== null; m = rule.re.exec(content)) {
-      const val = m[0];
-      // Prevent `sk-ant-...` from double-matching the generic OpenAI `sk-...` rule.
-      if (rule.provider === "openai" && val.startsWith("sk-ant-")) continue;
+      const val = m[1] ?? m[0];
+      // Prevent `sk-ant-...`, `sk-or-v1-...`, or gateway keys from double-matching the generic OpenAI `sk-...` rule.
+      if (rule.provider === "openai" && (val.startsWith("sk-ant-") || val.startsWith("sk-or-v1-") || val.startsWith("sk-gateway-"))) continue;
       const fp = fingerprint12(val);
       const line = lineOf(content, m.index);
       const dedupeKey = `${fp}:${line}:${rule.kind}`;

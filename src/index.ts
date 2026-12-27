@@ -145,3 +145,13 @@ export type { FixPatch, FixPlan, RetestDiff, RetestDiffEntry, RetestStatus } fro
 export { analyzeCors, analyzeWebHeaders, classifyCors, summarizeWebFindings } from "./web/checks.js";
 export type { WebFinding, WebGrade, WebObservation, WebSeverity } from "./web/checks.js";
 export { webCommand, WEB_DESCRIPTION, WEB_USAGE } from "./web/command.js";
+export { isAgentConfigPath, scanAgentConfig } from "./secrets/agent-configs.js";
+export type { AgentConfigFinding } from "./secrets/agent-configs.js";
+export { matchAdvisories, parsePackageLock, runDeps, scanGitHubWorkflow, scanNextMiddlewareAuth, scanPackageJsonScripts, summarizeDeps } from "./deps/scan.js";
+export type { AdvisoryRecord, DepsFinding, DepsGrade, DepsReport, DepsSeverity, ParsedDependency } from "./deps/types.js";
+export { analyzeDnsSnapshot, summarizeDns } from "./dns/checks.js";
+export type { DnsFinding, DnsGrade, DnsReport, DnsSeverity, DnsSnapshot } from "./dns/types.js";
+export { analyzeAiSourceFile, analyzeMcpServer, runAiAudit, summarizeAi } from "./ai/checks.js";
+export type { AiFinding, AiGrade, AiReport, AiSeverity, McpServerSnapshot, McpToolDescriptor } from "./ai/types.js";
+export { runEgressAudit, summarizeEgress } from "./egress/checks.js";
+export type { EgressFinding, EgressGrade, EgressReport, EgressSeverity, OAuthGrantSnapshot, OutboundVendorEvent } from "./egress/types.js";
