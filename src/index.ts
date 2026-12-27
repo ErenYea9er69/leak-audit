@@ -155,3 +155,18 @@ export { analyzeAiSourceFile, analyzeMcpServer, runAiAudit, summarizeAi } from "
 export type { AiFinding, AiGrade, AiReport, AiSeverity, McpServerSnapshot, McpToolDescriptor } from "./ai/types.js";
 export { runEgressAudit, summarizeEgress } from "./egress/checks.js";
 export type { EgressFinding, EgressGrade, EgressReport, EgressSeverity, OAuthGrantSnapshot, OutboundVendorEvent } from "./egress/types.js";
+export { collectLiveDnsSnapshot } from "./dns/live.js";
+export { classifyCapturedRequests, crawlWithBrowser, extractKeysFromJsonText, extractQueryKeys } from "./browser/crawler.js";
+export type { BrowserCrawlOptions, BrowserCrawlResult, CapturedBrowserRequest } from "./browser/crawler.js";
+export { analyzeOpenApiSpec, buildFirebaseStorageProbe, buildFirestoreProbe, buildGraphqlIntrospectionProbe, classifyFirestoreResponse, classifyGraphqlIntrospection, classifyPublicBucketListing } from "./adapters/backends.js";
+export type { AdapterBackend, AdapterFinding, AdapterProbeSpec, AdapterSeverity, ParsedOpenApiOperation } from "./adapters/backends.js";
+export { buildAutoIsolationConfig } from "./isolation/auto.js";
+export type { AutoIsolationOptions, AutoIsolationSummary } from "./isolation/auto.js";
+export { buildAttackPlan } from "./agent/planner.js";
+export type { AttackPlan, PlannedAction, PlannedActionKind, PlannerInput } from "./agent/planner.js";
+export { probeLiveAiAndMcp } from "./ai/live.js";
+export type { LiveAiProbeOptions, LiveAiProbeResult } from "./ai/live.js";
+export { extractVendorEventsFromRequests } from "./egress/capture.js";
+export { analyzeJwtClaims, analyzeOAuthAuthorizeUrl, compareEnumerationResponses, evaluateLogoutInvalidation } from "./auth/flows.js";
+export { describeKeyCapability } from "./secrets/capability.js";
+export type { KeyCapabilitySpec } from "./secrets/capability.js";

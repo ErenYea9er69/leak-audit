@@ -417,6 +417,33 @@ export function buildAuditReport(opts: ReportOptions): AuditReport {
     notTested.push(...opts.egress.notTested);
   }
 
+  // Chained finding correlation: client-exposed key/backend + proven unauthenticated DB read
+  if (opts.inventory !== undefined && opts.anon !== undefined) {
+    const readableTables = opts.anon.projects.flatMap((p) =>
+      p.results.filter((r) => r.verdict === "READABLE").map((r) => `${p.ref}.${r.name}`),
+    );
+    const hasPublicKey =
+      opts.inventory.backends.supabase.some((p) => p.publishableKeys.length > 0) ||
+      opts.inventory.secretClassKeys.length > 0;
+    if (hasPublicKey && readableTables.length > 0) {
+      push({
+        phase: "anon",
+        title: `Chained exposure: public client key enables unauthenticated read of ${readableTables.length} table(s)`,
+        object: readableTables.slice(0, 5).join(", "),
+        grade: "PROVEN",
+        severity: "critical",
+        hardCapApplied: "chained secret/key + confirmed DB read",
+        cwe: "CWE-862",
+        authRequired: "none",
+        exposure: "public",
+        dataSensitivity: "high",
+        impact: `Any visitor loading the frontend obtains the key needed to read database resources directly (${readableTables.slice(0, 8).join(", ")}).`,
+        correlationIds: [],
+        remediation: "Enable Row Level Security with strict per-user policies on every exposed table, and rotate any secret-class keys found in client bundles.",
+      });
+    }
+  }
+
   // Sort by severity desc, then grade
   const gradeRank: Record<EvidenceGrade, number> = { PROVEN: 0, TRACED: 1, LEAD: 2, UNVERIFIED: 3 };
   findings.sort((a, b) => severityRank(b.severity) - severityRank(a.severity) || gradeRank[a.grade] - gradeRank[b.grade]);
