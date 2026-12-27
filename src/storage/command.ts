@@ -95,7 +95,7 @@ export async function storageCommand(
   const sqlFiles = sqlPaths.flatMap(collectSql);
   const redactor = createRedactor({ extraTerms: [...ownerTerms] });
   const anonKey = process.env[anonKeyEnv]?.trim() || undefined;
-  const ledger = live !== undefined && projectRef !== undefined && buckets.length > 0 ? createLedger(live.scope, { redactor }) : undefined;
+  const ledger = live !== undefined && projectRef !== undefined && buckets.length > 0 ? createLedger(live.scope, { dir: `${resolve(scopePath)}.evidence`, redactor }) : undefined;
   const recorder = live !== undefined && ledger !== undefined ? createRecorder(live.guard, ledger) : undefined;
   const report = await runStorage({
     redactor,

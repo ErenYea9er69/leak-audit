@@ -24,6 +24,7 @@ import { webCommand, WEB_DESCRIPTION, WEB_USAGE } from "./web/command.js";
 import { depsCommand, DEPS_DESCRIPTION, DEPS_USAGE } from "./deps/command.js";
 import { dnsCommand, DNS_DESCRIPTION, DNS_USAGE } from "./dns/command.js";
 import { aiCommand, AI_DESCRIPTION, AI_USAGE } from "./ai/command.js";
+import { auditCommand, AUDIT_DESCRIPTION, AUDIT_USAGE } from "./audit/command.js";
 import { egressCommand, EGRESS_DESCRIPTION, EGRESS_USAGE } from "./egress/command.js";
 import { summarize, writeInventoryFile } from "./recon/inventory.js";
 import { runRecon } from "./recon/recon.js";
@@ -39,9 +40,10 @@ Usage:
   stranger-test check <scope.json> <METHOD> <url>
   stranger-test verify <scope.json>
   stranger-test purge <scope.json> <report-file>
-  stranger-test recon <scope.json> <https-url> [--max-requests N] [--max-scripts N] [--max-maps N]
+  ${AUDIT_USAGE}
+  stranger-test recon <https-url|scope.json https-url> [--max-requests N] [--max-scripts N] [--max-maps N]
                                                [--no-exposure] [--no-source-maps] [--out <file>]
-  ${WEB_USAGE}
+  stranger-test web <https-url|scope.json https-url> [--path </path> ...] [--max-requests N] [--out <file>]
 ${DEPS_USAGE}
 ${DNS_USAGE}
 ${AI_USAGE}
@@ -69,6 +71,7 @@ recon     Read the target the way a stranger's browser would and write an invent
           public code, routes, source maps, exposed files. GET and HEAD only; nothing is sent to a backend it finds.
           Every request goes through the guard and the ledger. The inventory is written redacted to <scope>.inventory.json
           (or --out). Uses at most 40% of the remaining request budget, 300 at most, unless --max-requests says otherwise.
+${AUDIT_DESCRIPTION}
 ${WEB_DESCRIPTION}
 ${DEPS_DESCRIPTION}
 ${DNS_DESCRIPTION}
@@ -163,6 +166,58 @@ function purgeEvidence(scope: Scope, scopePath: string, reportPath: string): num
   return ExitCode.OK;
 }
 
+function isHttpsUrlArg(value: string | undefined): value is string {
+  if (value === undefined || !/^https:\/\//i.test(value)) return false;
+  try {
+    new URL(value);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Builds a read-only in-memory scope for direct URL checks (`audit`/`recon`/`web`/`report`). */
+function buildReadOnlySelfScope(rawUrl: string, supabaseRef?: string): { scope: Scope; scopePath: string } {
+  const u = new URL(rawUrl);
+  if (u.protocol !== "https:" || u.username || u.password || u.port) {
+    throw new UsageError(`direct read-only mode needs a clean https URL, got: ${rawUrl}`);
+  }
+  if (supabaseRef !== undefined && !/^[a-z]{20}$/.test(supabaseRef)) {
+    throw new UsageError("--supabase must be a 20-letter lowercase project ref");
+  }
+  const host = u.hostname.toLowerCase();
+  const nowMs = Date.now();
+  const start = new Date(nowMs - 60_000);
+  const end = new Date(nowMs + 86_400_000);
+  const scope = parseScope({
+    version: 1,
+    authorization: {
+      owner_name: "self-check",
+      owner_email: "self-check@localhost.invalid",
+      permission_ref: `self-check:${host}`,
+      granted_on: start.toISOString().slice(0, 10),
+    },
+    window: {
+      start: start.toISOString(),
+      end: end.toISOString(),
+    },
+    environment: "production",
+    targets: {
+      hosts: [host],
+      api_bases: [],
+      supabase_projects: supabaseRef !== undefined ? [supabaseRef] : [],
+    },
+    allowed_actions: ["read"],
+    canary_tables: [],
+    limits: { max_requests: 200, max_requests_per_second: 2 },
+    emergency_contact: {
+      name: "self-check",
+      email: "self-check@localhost.invalid",
+    },
+  });
+  return { scope, scopePath: resolve(`${host}.self`) };
+}
+
 async function run(argv: string[]): Promise<number> {
   const [cmd, scopePath, ...rest] = argv;
   if (cmd === undefined || cmd === "--help" || cmd === "-h") {
@@ -173,7 +228,7 @@ async function run(argv: string[]): Promise<number> {
     out(VERSION);
     return ExitCode.OK;
   }
-  if (cmd !== "init" && cmd !== "quick" && cmd !== "validate" && cmd !== "check" && cmd !== "verify" && cmd !== "purge" && cmd !== "recon" && cmd !== "anon" && cmd !== "isolate" && cmd !== "internals" && cmd !== "storage" && cmd !== "secrets" && cmd !== "auth" && cmd !== "report" && cmd !== "fix" && cmd !== "retest" && cmd !== "sarif" && cmd !== "mass-assignment" && cmd !== "web" && cmd !== "deps" && cmd !== "dns" && cmd !== "ai" && cmd !== "egress") throw new UsageError(`unknown command: ${cmd}`);
+  if (cmd !== "init" && cmd !== "quick" && cmd !== "validate" && cmd !== "check" && cmd !== "verify" && cmd !== "purge" && cmd !== "recon" && cmd !== "anon" && cmd !== "isolate" && cmd !== "internals" && cmd !== "storage" && cmd !== "secrets" && cmd !== "auth" && cmd !== "report" && cmd !== "fix" && cmd !== "retest" && cmd !== "sarif" && cmd !== "mass-assignment" && cmd !== "web" && cmd !== "deps" && cmd !== "dns" && cmd !== "ai" && cmd !== "egress" && cmd !== "audit") throw new UsageError(`unknown command: ${cmd}`);
   if (scopePath === undefined) {
     if (cmd === "init") throw new UsageError("init needs <https-url>");
     if (cmd === "quick") throw new UsageError("quick needs <scope.json> <https-url>");
@@ -351,6 +406,10 @@ async function run(argv: string[]): Promise<number> {
     return fixCommand(scopePath, rest);
   }
   if (cmd === "report") {
+    if (isHttpsUrlArg(scopePath)) {
+      const self = buildReadOnlySelfScope(scopePath);
+      return reportCommand(self.scope, self.scopePath, rest);
+    }
     return reportCommand(loadScope(scopePath), scopePath, rest);
   }
   if (cmd === "deps") {
@@ -368,6 +427,24 @@ async function run(argv: string[]): Promise<number> {
   if (cmd === "egress") {
     loadScope(scopePath);
     return egressCommand(scopePath, rest, out);
+  }
+
+  if (cmd === "audit" && isHttpsUrlArg(scopePath)) {
+    const supIdx = rest.indexOf("--supabase");
+    const supabaseRef = supIdx >= 0 ? rest[supIdx + 1] : undefined;
+    const self = buildReadOnlySelfScope(scopePath, supabaseRef);
+    const guard = createGuard(self.scope, { killFile: join(dirname(self.scopePath), "STOP") });
+    return auditCommand({ scope: self.scope, scopePath: self.scopePath, guard, targetUrl: scopePath, ...(supabaseRef !== undefined ? { supabaseRef } : {}), args: rest, say: out });
+  }
+  if (cmd === "recon" && isHttpsUrlArg(scopePath)) {
+    const self = buildReadOnlySelfScope(scopePath);
+    const guard = createGuard(self.scope, { killFile: join(dirname(self.scopePath), "STOP") });
+    return reconCommand(self.scope, self.scopePath, guard, [scopePath, ...rest]);
+  }
+  if (cmd === "web" && isHttpsUrlArg(scopePath)) {
+    const self = buildReadOnlySelfScope(scopePath);
+    const guard = createGuard(self.scope, { killFile: join(dirname(self.scopePath), "STOP") });
+    return webCommand(self.scope, self.scopePath, guard, createRecorder(guard, createLedger(self.scope, { dir: `${self.scopePath}.evidence` })), [scopePath, ...rest], out);
   }
 
   const scope = loadScope(scopePath);
@@ -395,6 +472,12 @@ async function run(argv: string[]): Promise<number> {
     return ExitCode.OK;
   }
 
+  if (cmd === "audit") {
+    const host = scope.targets.hosts.find((h) => !h.startsWith("*."));
+    const targetUrl = host ? `https://${host}` : undefined;
+    if (!targetUrl) throw new UsageError("audit needs an https URL or an exact host in scope.targets.hosts");
+    return auditCommand({ scope, scopePath, guard, targetUrl, args: rest, say: out });
+  }
   if (cmd === "recon") return reconCommand(scope, scopePath, guard, rest);
   if (cmd === "web") return webCommand(scope, scopePath, guard, createRecorder(guard, createLedger(scope)), rest, out);
   if (cmd === "anon") return anonCommand(scope, scopePath, guard, rest);
@@ -438,7 +521,7 @@ async function reconCommand(scope: Scope, scopePath: string, guard: ReturnType<t
       outPath = resolve(v);
     } else throw new UsageError(`unknown option for recon: ${f}`);
   }
-  const ledger = createLedger(scope);
+  const ledger = createLedger(scope, { dir: evidenceDir(scopePath) });
   const recorder = createRecorder(guard, ledger);
   const redactor = createRedactor({ extraTerms: [scope.authorization.owner_name, scope.emergency_contact.name] });
   let code: number = ExitCode.OK;

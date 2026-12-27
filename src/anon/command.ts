@@ -133,7 +133,7 @@ export async function anonCommand(scope: Scope, scopePath: string, guard: Guard,
     say("RPC POST probes skipped: no scope-allowlisted RPC had STABLE/IMMUTABLE set-returning proof in the supplied SQL/catalog input.");
   }
 
-  const ledger = createLedger(scope);
+  const ledger = createLedger(scope, { dir: `${resolve(scopePath)}.evidence` });
   const recorder = createRecorder(guard, ledger);
   const redactor = createRedactor({ extraTerms: [scope.authorization.owner_name, scope.emergency_contact.name] });
 

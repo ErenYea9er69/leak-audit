@@ -101,7 +101,7 @@ export async function authCommand(
   const serverFiles = serverPaths.flatMap((p) => collectSources(p, "server"));
   const redactor = createRedactor({ extraTerms: [...ownerTerms] });
   const wantLive = live !== undefined && (inspectUrls.length > 0 || rateLimitUrls.length > 0);
-  const ledger = wantLive ? createLedger(live.scope, { redactor }) : undefined;
+  const ledger = wantLive ? createLedger(live.scope, { dir: `${resolve(scopePath)}.evidence`, redactor }) : undefined;
   const recorder = wantLive && ledger !== undefined ? createRecorder(live.guard, ledger) : undefined;
   const report = await runAuth({
     redactor,
