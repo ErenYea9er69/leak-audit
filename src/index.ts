@@ -184,6 +184,7 @@ export { AgentDecisionSchema, createLlmClient, extractJsonObject, parseAgentDeci
 export type { AgentDecision, LlmClient, LlmMessage, LlmProviderConfig, LlmResponse, ResolveLlmOptions } from "./agent/llm.js";
 export {
   DEFAULT_FIRESTORE_COLLECTIONS,
+  analyzeFirebaseRulesSource,
   assessFirebaseScope,
   runFirebaseAudit,
   summarizeFirebaseAudit,
@@ -193,8 +194,22 @@ export type {
   FirebaseAuditReport,
   FirebaseCheckResult,
   FirebaseProjectAssessment,
+  FirebaseRulesFile,
   FirebaseScopeAssessment,
 } from "./firebase/audit.js";
+export { expandFirstPartyBackendScope } from "./security/first-party-scope.js";
+export type { FirstPartyExpansionResult } from "./security/first-party-scope.js";
+export { analyzeIdentifierExposure, runSyntheticCrudIsolation } from "./idor/analyze.js";
+export type {
+  CrudCheckResult,
+  CrudProbeOutcome,
+  ExposedIdentifier,
+  IdentifierExposureReport,
+  IdentifierKind,
+  SyntheticCrudReport,
+  SyntheticCrudTestOptions,
+} from "./idor/analyze.js";
+export type { FirstPartyEvidence, TempAccountsPolicy } from "./scope.js";
 export {
   TempAuthConfigFileSchema,
   buildTempAccountIsolationConfig,
@@ -229,4 +244,4 @@ export type {
   StackDetectionInput,
   StackDetectionReport,
 } from "./detect/stack.js";
-export type { TempAccountsPolicy } from "./scope.js";
+

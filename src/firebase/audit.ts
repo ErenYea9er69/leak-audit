@@ -27,6 +27,11 @@ export const DEFAULT_FIRESTORE_COLLECTIONS: readonly string[] = [
   "config",
 ];
 
+export interface FirebaseRulesFile {
+  name: string;
+  content: string;
+}
+
 export interface FirebaseProjectAssessment {
   projectId: string;
   storageBucket?: string;
@@ -44,7 +49,7 @@ export interface FirebaseScopeAssessment {
 }
 
 export interface FirebaseCheckResult {
-  kind: "firestore_collection" | "storage_bucket";
+  kind: "firestore_collection" | "storage_bucket" | "rules_static";
   target: string;
   status: "exposed" | "denied" | "not_found" | "inconclusive" | "blocked";
   httpStatus: number | null;
@@ -59,6 +64,7 @@ export interface FirebaseAuditReport {
   projectId: string;
   storageBucket?: string;
   authorized: true;
+  rulesInspected: boolean;
   requests: { attempted: number; cap: number };
   checked: FirebaseCheckResult[];
   findings: AdapterFinding[];
@@ -75,8 +81,58 @@ export interface FirebaseAuditOptions {
   projectId: string;
   storageBucket?: string;
   collections?: readonly string[];
+  rulesFiles?: readonly FirebaseRulesFile[];
   maxRequests?: number;
   now?: () => number;
+}
+
+/**
+ * Static analyzer for actual Firestore (`firestore.rules`) and Storage (`storage.rules`) source files.
+ * Never infers rules from HTTP responses alone.
+ */
+export function analyzeFirebaseRulesSource(files: readonly FirebaseRulesFile[]): AdapterFinding[] {
+  const findings: AdapterFinding[] = [];
+  let seq = 0;
+
+  for (const file of files) {
+    const isStorage = /storage\.rules$/i.test(file.name) || /service\s+firebase\.storage/i.test(file.content);
+    const kind = isStorage ? "storage" : "firestore";
+    const text = file.content;
+
+    if (/allow\s+(?:read|write|read\s*,\s*write|list|get)\s*:\s*if\s+true\b/i.test(text)) {
+      const hasWrite = /allow\s+(?:write|read\s*,\s*write|create|update|delete)\s*:\s*if\s+true\b/i.test(text);
+      const hasList = /allow\s+(?:read|list|read\s*,\s*write)\s*:\s*if\s+true\b/i.test(text);
+      findings.push({
+        id: `firebase.rules.${++seq}`,
+        backend: "firebase",
+        code: hasWrite ? "firebase_rules_public_write" : "firebase_rules_public_read",
+        severity: hasWrite ? "critical" : "high",
+        grade: "TRACED",
+        cwe: "CWE-862",
+        object: file.name,
+        title: `${kind === "storage" ? "Storage" : "Firestore"} rules allow unauthenticated ${hasWrite ? "write" : hasList ? "read/list" : "access"} (\`if true\`)`,
+        detail: `Rule file ${file.name} explicitly permits unauthenticated access via \`if true\`.`,
+        remediation: `Replace \`if true\` with explicit authentication and ownership predicates (e.g. \`request.auth != null && request.auth.uid == resource.data.userId\`).`,
+      });
+    }
+
+    if (/match\s+\/\{(?:document|allPaths)=\*\*\}/i.test(text) && /allow\s+(?:read|write|read\s*,\s*write)\s*:\s*if\s+request\.auth\s*!=\s*null\s*;/i.test(text)) {
+      findings.push({
+        id: `firebase.rules.${++seq}`,
+        backend: "firebase",
+        code: "firebase_rules_wildcard_auth_only",
+        severity: "high",
+        grade: "TRACED",
+        cwe: "CWE-639",
+        object: file.name,
+        title: `Wildcard ${kind === "storage" ? "Storage" : "Firestore"} rule grants access to ANY authenticated user without ownership check`,
+        detail: `Rule file ${file.name} checks only \`request.auth != null\` on a wildcard path, allowing cross-user read/write (IDOR).`,
+        remediation: "Scope rules to specific collections/paths and enforce owner/tenant equality (`request.auth.uid == userId` or `resource.data.ownerId`).",
+      });
+    }
+  }
+
+  return findings;
 }
 
 /**
@@ -100,7 +156,8 @@ export function assessFirebaseScope(
     const relevantChecks = [
       "Firestore anonymous read check (GET with pageSize=1, no writes or dumps)",
       ...(fb.storageBucket ? [`Firebase Storage bucket listing check (${fb.storageBucket}, maxResults=1)`] : []),
-      "Data isolation review (requires explicit test accounts/tokens when Firestore rules require auth)",
+      "Firestore/Storage Security Rules static review (only when actual .rules files are supplied)",
+      "Data isolation review (requires test accounts/tokens when rules require auth)",
     ];
     projects.push({
       projectId,
@@ -109,14 +166,13 @@ export function assessFirebaseScope(
       relevantChecks,
       ...(!isAuth
         ? {
-            authorizationPrompt: `Firebase project "${projectId}" was detected as a backend dependency of the target app. Direct Firestore/Storage checks are out of scope. Explicitly authorize adding "${projectId}" to scope.targets.firebase_projects (via scope_authorize_firebase) before running firebase_audit.`,
+            authorizationPrompt: `Firebase project "${projectId}" was detected as a backend dependency. Enable include_first_party_backends, authorize it via scope_authorize_firebase, or add "${projectId}" to scope.targets.firebase_projects before running firebase_audit.`,
           }
         : {}),
       note: "A publicly visible Firebase project ID or browser API key is normal client configuration and is not a vulnerability by itself. Security depends on Firestore and Storage Security Rules.",
     });
   }
 
-  // Also include explicitly authorized Firebase projects not seen in frontend HTML (e.g. WAF-blocked page).
   for (const projectId of authorized) {
     if (seen.has(projectId)) continue;
     seen.add(projectId);
@@ -126,7 +182,7 @@ export function assessFirebaseScope(
       relevantChecks: [
         "Firestore anonymous read check (GET with pageSize=1, no writes or dumps)",
         "Firebase Storage bucket listing check (maxResults=1)",
-        "Data isolation review (requires explicit test accounts/tokens when Firestore rules require auth)",
+        "Firestore/Storage Security Rules static review (when .rules source is supplied)",
       ],
       note: "Authorized in scope.targets.firebase_projects. Run firebase_audit for safe read-only checks.",
     });
@@ -136,8 +192,8 @@ export function assessFirebaseScope(
   const summary = projects.length === 0
     ? "No Firebase project detected or authorized."
     : requiresPermission
-      ? `Detected ${projects.length} Firebase project(s); explicit scope authorization is required before testing: ${projects.filter((p) => !p.authorizedInScope).map((p) => p.projectId).join(", ")}.`
-      : `${projects.length} Firebase project(s) authorized for safe read-only testing.`;
+      ? `Detected ${projects.length} Firebase project(s); authorization required for: ${projects.filter((p) => !p.authorizedInScope).map((p) => p.projectId).join(", ")}.`
+      : `${projects.length} first-party Firebase project(s) authorized for safe read-only testing.`;
 
   return {
     detected: projects.length > 0,
@@ -148,7 +204,7 @@ export function assessFirebaseScope(
 }
 
 /**
- * Safe, non-destructive Firebase audit (Firestore pageSize=1 GET + Storage maxResults=1 GET).
+ * Safe, non-destructive Firebase audit (Firestore pageSize=1 GET + Storage maxResults=1 GET + optional static .rules review).
  * Refuses to run unless the projectId is explicitly authorized in scope.targets.firebase_projects.
  */
 export async function runFirebaseAudit(opts: FirebaseAuditOptions): Promise<FirebaseAuditReport> {
@@ -159,7 +215,7 @@ export async function runFirebaseAudit(opts: FirebaseAuditOptions): Promise<Fire
   const allowed = new Set<string>((opts.scope.targets.firebase_projects ?? []).map((p) => p.toLowerCase()));
   if (!allowed.has(projectId)) {
     throw new OutOfScopeError(
-      `Firebase project "${projectId}" is not authorized in scope.targets.firebase_projects. Ask for explicit permission and authorize it via scope_authorize_firebase first.`,
+      `Firebase project "${projectId}" is not authorized in scope.targets.firebase_projects.`,
     );
   }
 
@@ -175,16 +231,31 @@ export async function runFirebaseAudit(opts: FirebaseAuditOptions): Promise<Fire
   const checked: FirebaseCheckResult[] = [];
   const findings: AdapterFinding[] = [];
   const skipped: string[] = [];
+  const rulesInspected = (opts.rulesFiles?.length ?? 0) > 0;
   const notTested: string[] = [
-    "No Firestore writes, deletes, or bulk dumps were performed.",
+    "No Firestore writes, deletes, or bulk dumps were performed against live project data.",
     "No Firebase Auth endpoints (identitytoolkit/securetoken) were contacted.",
     "A publicly visible Firebase project ID or browser API key was not scored as a vulnerability by itself.",
-    "Authenticated cross-user Firestore data isolation requires client-provided Firebase ID tokens or authorized test accounts.",
+    "Authenticated cross-user Firestore data isolation requires test accounts or Firebase ID tokens.",
   ];
+
+  if (rulesInspected) {
+    const ruleFindings = analyzeFirebaseRulesSource(opts.rulesFiles!);
+    findings.push(...ruleFindings.map((f) => ({ ...f, title: opts.redactor.text(f.title), detail: opts.redactor.text(f.detail) })));
+    checked.push({
+      kind: "rules_static",
+      target: opts.rulesFiles!.map((f) => f.name).join(", "),
+      status: ruleFindings.length > 0 ? "exposed" : "denied",
+      httpStatus: null,
+      detail: `Inspected ${opts.rulesFiles!.length} Security Rules source file(s); found ${ruleFindings.length} issue(s).`,
+      correlationId: "firebase.rules.static",
+    });
+  } else {
+    notTested.push("Actual firestore.rules / storage.rules source files were not supplied; Security Rules were NOT claimed inspected from HTTP responses alone.");
+  }
 
   let seq = 0;
   try {
-    // 1. Firestore Security Rules / anonymous read checks (pageSize=1, GET only)
     for (const col of collections) {
       if (fetcher.remaining() <= 0) {
         skipped.push(`firestore/${col} (request cap reached)`);
@@ -210,7 +281,7 @@ export async function runFirebaseAudit(opts: FirebaseAuditOptions): Promise<Fire
             title: opts.redactor.text(finding.title),
             detail: opts.redactor.text(finding.detail),
           });
-          checked.push({ kind: "firestore_collection", target: `${projectId}/${col}`, status: "exposed", httpStatus: status, detail: `Unauthenticated read returned document metadata (values redacted).`, correlationId: cid });
+          checked.push({ kind: "firestore_collection", target: `${projectId}/${col}`, status: "exposed", httpStatus: status, detail: "Unauthenticated read returned document metadata (values redacted).", correlationId: cid });
         } else {
           checked.push({ kind: "firestore_collection", target: `${projectId}/${col}`, status: "denied", httpStatus: status, detail: "HTTP 200 returned no readable documents.", correlationId: cid });
         }
@@ -219,7 +290,6 @@ export async function runFirebaseAudit(opts: FirebaseAuditOptions): Promise<Fire
       }
     }
 
-    // 2. Firebase Storage bucket listing check (maxResults=1, GET only)
     if (fetcher.remaining() > 0) {
       const storageProbe = buildFirebaseStorageProbe(storageBucket);
       const cid = `firebase.st.${++seq}`;
@@ -260,6 +330,7 @@ export async function runFirebaseAudit(opts: FirebaseAuditOptions): Promise<Fire
     projectId,
     storageBucket,
     authorized: true,
+    rulesInspected,
     requests: { attempted: fetcher.spent, cap: fetcher.cap },
     checked,
     findings,
@@ -272,5 +343,5 @@ export async function runFirebaseAudit(opts: FirebaseAuditOptions): Promise<Fire
 export function summarizeFirebaseAudit(r: FirebaseAuditReport): string {
   const exposed = r.checked.filter((c) => c.status === "exposed").length;
   const denied = r.checked.filter((c) => c.status === "denied").length;
-  return `firebase          ${r.projectId}: ${r.checked.length} check(s) (exposed:${exposed}, denied:${denied}, findings:${r.findings.length})`;
+  return `firebase          ${r.projectId}: ${r.checked.length} check(s) (exposed:${exposed}, denied:${denied}, findings:${r.findings.length}, rulesInspected:${r.rulesInspected})`;
 }

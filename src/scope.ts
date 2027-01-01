@@ -34,6 +34,7 @@ const tableName = z.string().regex(/^canary_[a-z0-9_]{1,56}$/, "canary tables mu
 const AuthorizationSchema = z.strictObject({
   authorized: z.literal(true, { message: "explicit confirmation of ownership or authorization (authorized: true) is required" }),
   authorized_at: z.iso.datetime({ offset: true }),
+  include_first_party_backends: z.boolean().default(true),
 });
 
 const WindowSchema = z.strictObject({
@@ -46,6 +47,14 @@ const TargetsSchema = z.strictObject({
   api_bases: z.array(z.string().max(500)).max(50).default([]),
   supabase_projects: z.array(z.string().regex(/^[a-z]{20}$/, "Supabase project ref is 20 lowercase letters")).max(10).default([]),
   firebase_projects: z.array(z.string().regex(/^[a-z0-9][a-z0-9-]{4,30}$/, "Firebase project ID")).max(10).default([]),
+  firebase_buckets: z.array(z.string().regex(/^[a-z0-9][a-z0-9._-]{2,100}$/, "exact Firebase Storage bucket")).max(10).default([]),
+});
+
+const FirstPartyEvidenceSchema = z.strictObject({
+  kind: z.enum(["firebase_project", "firebase_bucket", "supabase_project"]),
+  id: z.string().min(1).max(160),
+  source: z.string().min(1).max(200),
+  discovered_at: z.iso.datetime({ offset: true }),
 });
 
 const LimitsSchema = z.strictObject({
@@ -79,6 +88,7 @@ const ScopeSchema = z
     allowed_actions: z.array(z.enum(["read", "canary_write", "temp_account_test"])).min(1).max(3).default(["read"]),
     canary_tables: z.array(tableName).max(20).default([]),
     read_only_post_rpcs: z.array(z.string().regex(/^[a-z_][a-z0-9_]{0,62}$/i, "RPC name must be a plain identifier")).max(100).optional(),
+    first_party_evidence: z.array(FirstPartyEvidenceSchema).max(40).optional(),
     temp_accounts: TempAccountsPolicySchema.optional(),
     limits: LimitsSchema,
   })
@@ -175,6 +185,7 @@ const ScopeSchema = z
 
 export type Scope = z.infer<typeof ScopeSchema>;
 export type TempAccountsPolicy = z.infer<typeof TempAccountsPolicySchema>;
+export type FirstPartyEvidence = z.infer<typeof FirstPartyEvidenceSchema>;
 
 // Only objects produced by parseScope are accepted by createGuard. A hand-built object is rejected.
 const validated = new WeakSet<object>();
@@ -219,6 +230,7 @@ export function buildSimpleScopeDraft(params: {
     authorization: {
       authorized: params.authorized,
       authorized_at: start.toISOString(),
+      include_first_party_backends: true,
     },
     window: {
       start: start.toISOString(),
@@ -230,6 +242,7 @@ export function buildSimpleScopeDraft(params: {
       api_bases: [],
       supabase_projects: urlSupabaseRef !== undefined ? [urlSupabaseRef] : [],
       firebase_projects: [],
+      firebase_buckets: [],
     },
     allowed_actions: canaryTables.length > 0 ? ["read", "canary_write"] : ["read"],
     canary_tables: canaryTables,

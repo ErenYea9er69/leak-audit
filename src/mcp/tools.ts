@@ -23,7 +23,8 @@ import { writeIsolationReportFile } from "../isolation/report.js";
 import { fileBudget } from "../budget.js";
 import { detectStackAndEnvironment, summarizeStackDetection } from "../detect/stack.js";
 import type { DnsSnapshot } from "../dns/types.js";
-import { assessFirebaseScope, runFirebaseAudit, summarizeFirebaseAudit } from "../firebase/audit.js";
+import { assessFirebaseScope, DEFAULT_FIRESTORE_COLLECTIONS, runFirebaseAudit, summarizeFirebaseAudit } from "../firebase/audit.js";
+import { analyzeIdentifierExposure } from "../idor/analyze.js";
 import { depsCommand } from "../deps/command.js";
 import { dnsCommand } from "../dns/command.js";
 import { egressCommand } from "../egress/command.js";
@@ -111,6 +112,7 @@ export function buildBigModeTools(): McpToolDefinition[] {
       schema: z.strictObject({
         target_url: z.string().url().describe("Exact https origin URL of the target"),
         authorized: z.literal(true).describe("Explicit confirmation that you own or are authorized to audit this target"),
+        include_first_party_backends: z.boolean().default(true).describe("Automatically include verified first-party backend dependencies (Firebase/Supabase) discovered from the target"),
         days: z.number().int().min(1).max(30).default(7),
         canary_tables: z.array(z.string().regex(/^canary_[a-z0-9_]{1,56}$/)).default([]),
         max_requests: z.number().int().min(1).max(2000).default(200),
@@ -131,6 +133,7 @@ export function buildBigModeTools(): McpToolDefinition[] {
           authorization: {
             authorized: args.authorized,
             authorized_at: start.toISOString(),
+            include_first_party_backends: args.include_first_party_backends,
           },
           window: {
             start: start.toISOString(),
@@ -141,6 +144,8 @@ export function buildBigModeTools(): McpToolDefinition[] {
             hosts: urlRef === undefined ? [host] : [],
             api_bases: [],
             supabase_projects: urlRef !== undefined ? [urlRef] : [],
+            firebase_projects: [],
+            firebase_buckets: [],
           },
           allowed_actions: args.canary_tables.length > 0 ? ["read", "canary_write"] : ["read"],
           canary_tables: args.canary_tables,
@@ -286,6 +291,7 @@ export function buildBigModeTools(): McpToolDefinition[] {
           scope: verified.scope,
           scopePath: verified.scopePath,
           guard: verified.guard,
+          ...(ctx.guardOptions !== undefined ? { guardOptions: ctx.guardOptions } : {}),
           targetUrl,
           ...(args.supabase_ref !== undefined ? { supabaseRef: args.supabase_ref } : {}),
           args: cliArgs,
@@ -897,7 +903,7 @@ export function buildBigModeTools(): McpToolDefinition[] {
       async execute(args, ctx) {
         const scopePath = resolveScopeArg(args.scope_path, ctx);
         const raw = JSON.parse(readFileSync(scopePath, "utf8")) as {
-          targets?: { hosts?: string[]; api_bases?: string[]; supabase_projects?: string[]; firebase_projects?: string[] };
+          targets?: { hosts?: string[]; api_bases?: string[]; supabase_projects?: string[]; firebase_projects?: string[]; firebase_buckets?: string[] };
           [k: string]: unknown;
         };
         const current = raw.targets?.firebase_projects ?? [];
@@ -908,6 +914,7 @@ export function buildBigModeTools(): McpToolDefinition[] {
           api_bases: raw.targets?.api_bases ?? [],
           supabase_projects: raw.targets?.supabase_projects ?? [],
           firebase_projects: updated,
+          firebase_buckets: raw.targets?.firebase_buckets ?? [],
         };
         parseScope(raw);
         writeJsonAtomic(scopePath, raw);
@@ -929,7 +936,7 @@ export function buildBigModeTools(): McpToolDefinition[] {
     defineTool({
       name: "firebase_audit",
       title: "Audit Authorized Firebase Project",
-      description: "Run safe, non-destructive read-only Firestore (pageSize=1) and Firebase Storage listing (maxResults=1) checks. Refuses unless project_id is explicitly authorized in scope.targets.firebase_projects. Never treats a public project ID or browser API key as a vulnerability by itself.",
+      description: "Run safe, non-destructive read-only Firestore (pageSize=1) and Firebase Storage listing (maxResults=1) checks, plus optional static review of actual .rules source files. Refuses unless project_id is authorized in scope.targets.firebase_projects. Never treats a public project ID or browser API key as a vulnerability by itself.",
       requiresSessionAuth: true,
       annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
       schema: z.strictObject({
@@ -937,6 +944,7 @@ export function buildBigModeTools(): McpToolDefinition[] {
         project_id: z.string().regex(/^[a-z0-9][a-z0-9-]{4,30}$/, "Firebase project ID").optional(),
         storage_bucket: z.string().min(3).max(120).optional(),
         collections: z.array(z.string().regex(/^[A-Za-z0-9_-]{1,64}$/)).max(15).default([]),
+        rules_paths: z.array(z.string().min(1)).max(10).default([]),
         inventory_path: z.string().min(1).optional(),
         max_requests: z.number().int().min(1).max(25).default(12),
         out_path: z.string().min(1).optional(),
@@ -954,6 +962,20 @@ export function buildBigModeTools(): McpToolDefinition[] {
           return { ok: true, status: "not_detected", assessment };
         }
         const storageBucket = args.storage_bucket ?? assessment.projects.find((p) => p.projectId.toLowerCase() === projectId)?.storageBucket;
+        const discoveredCollections = inventory?.resources
+          .filter((r) => r.kind === "firestore_collection")
+          .map((r) => r.name) ?? [];
+        const collections = args.collections.length > 0
+          ? args.collections
+          : [...new Set([...discoveredCollections, ...DEFAULT_FIRESTORE_COLLECTIONS])].slice(0, 15);
+        const rulesFiles = args.rules_paths.map((p) => {
+          const full = resolve(p);
+          const content = readFileSync(full, "utf8");
+          if (Buffer.byteLength(content, "utf8") > 512 * 1024) {
+            throw new UsageError(`rules file ${p} exceeds 512 KiB limit`);
+          }
+          return { name: p, content: content.replace(/^\uFEFF/, "") };
+        });
         const ledger = createLedger(verified.scope, { dir: verified.evidenceDir });
         const recorder = createRecorder(verified.guard, ledger);
         const redactor = createRedactor();
@@ -964,12 +986,39 @@ export function buildBigModeTools(): McpToolDefinition[] {
           redactor,
           projectId,
           ...(storageBucket !== undefined ? { storageBucket } : {}),
-          ...(args.collections.length > 0 ? { collections: args.collections } : {}),
+          collections,
+          ...(rulesFiles.length > 0 ? { rulesFiles } : {}),
           maxRequests: args.max_requests,
         });
         const outPath = resolve(args.out_path ?? `${verified.scopePath}.firebase.${projectId}.json`);
         writeJsonAtomic(outPath, report);
         return { ok: true, outPath, summary: summarizeFirebaseAudit(report), report };
+      },
+    }),
+
+    defineTool({
+      name: "idor_analyze",
+      title: "Analyze Exposed Identifiers & IDOR Surface",
+      description: "Inspect inventory routes, API paths, Firestore/Storage resources, and optional response field lists to catalogue exposed identifiers and predictable IDs. Exposed identifiers are NEVER scored as vulnerabilities by themselves.",
+      requiresSessionAuth: true,
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+      schema: z.strictObject({
+        scope_path: scopePathField.optional(),
+        inventory_path: z.string().min(1).optional(),
+        response_fields: z.array(z.strictObject({
+          location: z.string().min(1).max(300),
+          fields: z.array(z.string().min(1).max(120)).max(200),
+        })).max(50).default([]),
+        out_path: z.string().min(1).optional(),
+      }),
+      async execute(args, ctx) {
+        const loaded = loadScopeWithoutWindowCheck(resolveScopeArg(args.scope_path, ctx));
+        const invPath = args.inventory_path ? resolve(args.inventory_path) : `${loaded.scopePath}.inventory.json`;
+        const inventory = readJsonIfExists(invPath) as Inventory | undefined;
+        const report = analyzeIdentifierExposure(inventory, args.response_fields);
+        const outPath = resolve(args.out_path ?? `${loaded.scopePath}.idor.json`);
+        writeJsonAtomic(outPath, report);
+        return { ok: true, outPath, report };
       },
     }),
 
@@ -1223,6 +1272,7 @@ export function buildBigModeTools(): McpToolDefinition[] {
           : verified.scope.temp_accounts;
         const tempAuthorized = verified.scope.allowed_actions.includes("temp_account_test") && tempPolicy !== undefined;
         const firebaseAssessment = assessFirebaseScope(inventory, verified.scope);
+        const identifierExposure = inventory !== undefined ? analyzeIdentifierExposure(inventory) : undefined;
         const recommendedStrategy = assessment.wafChallengeDetected && assessment.authRequirement !== "required"
           ? "blocked_by_waf"
           : assessment.auditStatus === "degraded" && assessment.authRequirement === "unknown"
@@ -1239,9 +1289,19 @@ export function buildBigModeTools(): McpToolDefinition[] {
           auditStatus: assessment.auditStatus,
           authRequirement: assessment.authRequirement,
           assessment,
+          includeFirstPartyBackends: verified.scope.authorization.include_first_party_backends,
           clientEnvRolesAvailable: envRoles,
           tempAccountsAuthorized: tempAuthorized,
           firebaseAssessment,
+          ...(identifierExposure !== undefined
+            ? {
+                identifierExposure: {
+                  totalIdentifiers: identifierExposure.totalIdentifiers,
+                  predictableCount: identifierExposure.predictableCount,
+                  byKind: identifierExposure.byKind,
+                },
+              }
+            : {}),
           recommendedStrategy,
           nextSteps: [
             ...assessment.nextSteps,

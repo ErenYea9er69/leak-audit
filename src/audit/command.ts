@@ -1,5 +1,5 @@
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
-import { resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { buildAttackPlan } from "../agent/planner.js";
 import { detectStackAndEnvironment, summarizeStackDetection, type StackDetectionReport } from "../detect/stack.js";
 import { aiCommand } from "../ai/command.js";
@@ -30,7 +30,8 @@ import { runEgressAudit, summarizeEgress } from "../egress/checks.js";
 import { egressCommand } from "../egress/command.js";
 import { extractVendorEventsFromRequests } from "../egress/capture.js";
 import { ExitCode, OutOfScopeError, StrangerTestError, UsageError } from "../errors.js";
-import type { Guard } from "../guard.js";
+import { createGuard, type Guard, type GuardOptions } from "../guard.js";
+import { analyzeIdentifierExposure, type IdentifierExposureReport } from "../idor/analyze.js";
 import { internalsCommand } from "../internals/command.js";
 import { isolateCommand } from "../isolation/command.js";
 import { createLedger } from "../ledger.js";
@@ -41,11 +42,12 @@ import { ReconAbort } from "../recon/fetcher.js";
 import { summarize, writeInventoryFile, type Inventory } from "../recon/inventory.js";
 import { runRecon } from "../recon/recon.js";
 import { reportCommand } from "../report/command.js";
-import { assessFirebaseScope, runFirebaseAudit, summarizeFirebaseAudit, type FirebaseScopeAssessment } from "../firebase/audit.js";
+import { assessFirebaseScope, DEFAULT_FIRESTORE_COLLECTIONS, runFirebaseAudit, summarizeFirebaseAudit, type FirebaseScopeAssessment } from "../firebase/audit.js";
 import type { AuditReport, AuditStatus } from "../report/types.js";
 import type { Scope } from "../scope.js";
 import { secretsCommand } from "../secrets/command.js";
 import { isUrlInScope } from "../security/auth-context.js";
+import { expandFirstPartyBackendScope, type FirstPartyExpansionResult } from "../security/first-party-scope.js";
 import { storageCommand } from "../storage/command.js";
 import { VERSION } from "../version.js";
 import { webCommand } from "../web/command.js";
@@ -69,6 +71,7 @@ export interface AuditCommandOptions {
   scope: Scope;
   scopePath: string;
   guard: Guard;
+  guardOptions?: GuardOptions;
   targetUrl: string;
   supabaseRef?: string;
   args: string[];
@@ -91,6 +94,12 @@ export interface BigModeRunResult {
   stackDetection: StackDetectionReport;
   conditionalAuth: ConditionalAuthResult;
   firebaseAssessment: FirebaseScopeAssessment;
+  firstPartyAdded?: FirstPartyExpansionResult["added"];
+  identifierExposure?: {
+    totalIdentifiers: number;
+    predictableCount: number;
+    byKind: IdentifierExposureReport["byKind"];
+  };
   nextSteps: string[];
   reportSummary?: {
     headline: string;
@@ -224,6 +233,9 @@ export async function runBigModeAudit(opts: AuditCommandOptions): Promise<BigMod
   const blocked: string[] = [];
   const skipped: string[] = [];
   const artifacts: Record<string, string> = {};
+  let activeScope = scope;
+  let activeGuard = guard;
+  let firstPartyAdded: FirstPartyExpansionResult["added"] = [];
   let originBlockedByWaf = false;
 
   const runPhase = async (label: string, fn: () => Promise<void>): Promise<void> => {
@@ -273,6 +285,28 @@ export async function runBigModeAudit(opts: AuditCommandOptions): Promise<BigMod
     skipped.push("recon (direct Supabase project host; frontend crawl not applicable)");
   }
 
+  // 1b. Automatic first-party backend scope expansion (single initial authorization covers verified first-party dependencies)
+  const expanded = expandFirstPartyBackendScope(activeScope, inventory, { scopePath });
+  if (expanded.expanded) {
+    activeScope = expanded.scope;
+    activeGuard = createGuard(activeScope, {
+      ...(opts.guardOptions ?? {}),
+      killFile: join(dirname(base), "STOP"),
+    });
+    firstPartyAdded = expanded.added;
+    const fpPath = `${base}.first-party-scope.json`;
+    writeJsonAtomic(fpPath, {
+      added: expanded.added,
+      allEvidence: expanded.allEvidence,
+      targets: activeScope.targets,
+    });
+    artifacts["firstPartyScope"] = fpPath;
+    say(`\n=== first-party-scope ===`);
+    for (const item of expanded.added) {
+      say(`  added ${item.kind}: ${item.id} (evidence: ${item.source})`);
+    }
+  }
+
   // 2. Optional Playwright SPA browser crawl
   let crawl: BrowserCrawlResult | undefined;
   if (!skipBrowser && !isDirectSupabaseTarget) {
@@ -317,9 +351,9 @@ export async function runBigModeAudit(opts: AuditCommandOptions): Promise<BigMod
     skipped.push("web (blocked by WAF/anti-bot challenge)");
   } else {
     await runPhase("web", async () => {
-      const ledger = createLedger(scope, { dir: evidenceDir });
-      const recorder = createRecorder(guard, ledger);
-      await webCommand(scope, scopePath, guard, recorder, [targetUrl, "--out", webPath], say);
+      const ledger = createLedger(activeScope, { dir: evidenceDir });
+      const recorder = createRecorder(activeGuard, ledger);
+      await webCommand(activeScope, scopePath, activeGuard, recorder, [targetUrl, "--out", webPath], say);
       if (existsSync(webPath)) {
         artifacts["web"] = webPath;
         reportArgs.push("--web", webPath);
@@ -340,7 +374,7 @@ export async function runBigModeAudit(opts: AuditCommandOptions): Promise<BigMod
     skipped.push("auth (blocked by WAF/anti-bot challenge)");
   } else {
     await runPhase("auth", async () => {
-      await authCommand(scopePath, ["--inspect-url", targetUrl, "--out", authPath], [], say, { scope, guard });
+      await authCommand(scopePath, ["--inspect-url", targetUrl, "--out", authPath], [], say, { scope: activeScope, guard: activeGuard });
       if (existsSync(authPath)) {
         artifacts["auth"] = authPath;
         reportArgs.push("--auth", authPath);
@@ -430,9 +464,9 @@ export async function runBigModeAudit(opts: AuditCommandOptions): Promise<BigMod
         await aiCommand(scopePath, aiArgs, say);
       }
       if (mcpUrls.length > 0 || aiUrls.length > 0) {
-        const ledger = createLedger(scope, { dir: evidenceDir });
-        const recorder = createRecorder(guard, ledger);
-        const res = await probeLiveAiAndMcp({ guard, recorder, mcpUrls, aiUrls });
+        const ledger = createLedger(activeScope, { dir: evidenceDir });
+        const recorder = createRecorder(activeGuard, ledger);
+        const res = await probeLiveAiAndMcp({ guard: activeGuard, recorder, mcpUrls, aiUrls });
         const existing = existsSync(aiPath) ? (JSON.parse(readFileSync(aiPath, "utf8")) as AiReport) : undefined;
         const mergedFindings = [...(existing?.findings ?? []), ...res.findings];
         const mergedNotTested = [...new Set([...(existing?.notTested ?? []), ...res.notTested])];
@@ -487,7 +521,7 @@ export async function runBigModeAudit(opts: AuditCommandOptions): Promise<BigMod
 
   // 9. Supabase anonymous access (explicit --supabase, scope.targets.supabase_projects, or discovered in-scope ref)
   const discoveredRef = inventory?.backends?.supabase?.find((p) => p.scope === "in_scope")?.ref;
-  const effectiveRef = effectiveSupabaseArg ?? scope.targets.supabase_projects[0] ?? discoveredRef;
+  const effectiveRef = effectiveSupabaseArg ?? activeScope.targets.supabase_projects[0] ?? discoveredRef;
   if (effectiveRef !== undefined) {
     const anonPath = `${base}.anon.json`;
     await runPhase("anon", async () => {
@@ -496,7 +530,7 @@ export async function runBigModeAudit(opts: AuditCommandOptions): Promise<BigMod
       if (guessTables) anonArgs.push("--guess-tables");
       if (catalogPath !== undefined) anonArgs.push("--catalog", catalogPath);
       for (const s of sqlPaths) anonArgs.push("--sql", s);
-      await anonCommand(scope, scopePath, guard, anonArgs, say);
+      await anonCommand(activeScope, scopePath, activeGuard, anonArgs, say);
       if (existsSync(anonPath)) {
         artifacts["anon"] = anonPath;
         reportArgs.push("--anon", anonPath);
@@ -511,13 +545,17 @@ export async function runBigModeAudit(opts: AuditCommandOptions): Promise<BigMod
   }
 
   // 9b. Firebase dependency assessment & authorized read-only audit
-  const firebaseAssessment = assessFirebaseScope(inventory, scope);
+  const firebaseAssessment = assessFirebaseScope(inventory, activeScope);
   const firebaseAssessPath = `${base}.firebase-assessment.json`;
   writeJsonAtomic(firebaseAssessPath, firebaseAssessment);
   artifacts["firebaseAssessment"] = firebaseAssessPath;
   if (firebaseAssessment.detected) {
     say(`\n=== firebase ===`);
     say(`firebase          ${firebaseAssessment.summary}`);
+    const discoveredCollections = [...new Set([
+      ...(inventory?.resources.filter((r) => r.kind === "firestore_collection").map((r) => r.name) ?? []),
+      ...DEFAULT_FIRESTORE_COLLECTIONS,
+    ])].slice(0, 15);
     for (const proj of firebaseAssessment.projects) {
       if (!proj.authorizedInScope) {
         skipped.push(`firebase:${proj.projectId} (requires explicit scope authorization via scope_authorize_firebase)`);
@@ -525,16 +563,17 @@ export async function runBigModeAudit(opts: AuditCommandOptions): Promise<BigMod
       }
       const fbPath = `${base}.firebase.${proj.projectId}.json`;
       await runPhase(`firebase (${proj.projectId})`, async () => {
-        const ledger = createLedger(scope, { dir: evidenceDir });
-        const recorder = createRecorder(guard, ledger);
+        const ledger = createLedger(activeScope, { dir: evidenceDir });
+        const recorder = createRecorder(activeGuard, ledger);
         const redactor = createRedactor();
         const fbReport = await runFirebaseAudit({
-          scope,
-          guard,
+          scope: activeScope,
+          guard: activeGuard,
           recorder,
           redactor,
           projectId: proj.projectId,
           ...(proj.storageBucket !== undefined ? { storageBucket: proj.storageBucket } : {}),
+          collections: discoveredCollections,
         });
         writeJsonAtomic(fbPath, fbReport);
         say(summarizeFirebaseAudit(fbReport));
@@ -544,6 +583,15 @@ export async function runBigModeAudit(opts: AuditCommandOptions): Promise<BigMod
     }
   }
 
+  // 9c. Identifier exposure / IDOR surface analysis (never flags exposed IDs alone as vulnerabilities)
+  const idorReport = analyzeIdentifierExposure(inventory);
+  const idorPath = `${base}.idor.json`;
+  writeJsonAtomic(idorPath, idorReport);
+  artifacts["idor"] = idorPath;
+  ran.push("idor");
+  say(`\n=== idor ===`);
+  say(`idor              ${idorReport.totalIdentifiers} exposed identifier(s) (${idorReport.predictableCount} predictable) -> ${idorPath}`);
+
   // 10. Storage, internals, secrets, deps (all unauthenticated / offline before conditional auth)
   if (effectiveRef !== undefined && buckets.length > 0) {
     const storagePath = `${base}.storage.json`;
@@ -552,7 +600,7 @@ export async function runBigModeAudit(opts: AuditCommandOptions): Promise<BigMod
       if (anonKeyEnv !== undefined) stArgs.push("--anon-key-env", anonKeyEnv);
       for (const b of buckets) stArgs.push("--bucket", b);
       for (const s of sqlPaths) stArgs.push("--sql", s);
-      await storageCommand(scopePath, stArgs, [], say, { scope, guard });
+      await storageCommand(scopePath, stArgs, [], say, { scope: activeScope, guard: activeGuard });
       if (existsSync(storagePath)) {
         artifacts["storage"] = storagePath;
         reportArgs.push("--storage", storagePath);
@@ -631,7 +679,7 @@ export async function runBigModeAudit(opts: AuditCommandOptions): Promise<BigMod
   const tempPolicy = tempAuthConfigPath !== undefined
     ? loadTempAuthConfig(tempAuthConfigPath)
     : scope.temp_accounts;
-  const tempAuthorized = scope.allowed_actions.includes("temp_account_test") && tempPolicy !== undefined;
+  const tempAuthorized = activeScope.allowed_actions.includes("temp_account_test") && tempPolicy !== undefined;
 
   let conditionalAuth: ConditionalAuthResult = {
     startedUnauthenticated: true,
@@ -656,7 +704,7 @@ export async function runBigModeAudit(opts: AuditCommandOptions): Promise<BigMod
     await runPhase("isolate", async () => {
       const isoArgs = [isolationPath!, "--out", isoPath];
       if (existsSync(inventoryPath)) isoArgs.push("--inventory", inventoryPath);
-      await isolateCommand(scope, scopePath, guard, isoArgs, say);
+      await isolateCommand(activeScope, scopePath, activeGuard, isoArgs, say);
       if (existsSync(isoPath)) {
         artifacts["isolation"] = isoPath;
         reportArgs.push("--isolation", isoPath);
@@ -677,11 +725,11 @@ export async function runBigModeAudit(opts: AuditCommandOptions): Promise<BigMod
               .map((url) => ({ url, method: "GET", resourceType: "fetch", queryKeys: [], bodyKeys: [], hasAuthHeader: true, hasCookie: false })),
       });
       autoBuilt.config.roles = envRoles;
-      const ledger = createLedger(scope, { dir: evidenceDir });
-      const recorder = createRecorder(guard, ledger);
+      const ledger = createLedger(activeScope, { dir: evidenceDir });
+      const recorder = createRecorder(activeGuard, ledger);
       const redactor = createRedactor();
       const report = await runIsolation({
-        guard,
+        guard: activeGuard,
         recorder,
         redactor,
         config: autoBuilt.config,
@@ -701,7 +749,7 @@ export async function runBigModeAudit(opts: AuditCommandOptions): Promise<BigMod
     say(`  switching to authorized temporary test account(s) (max ${Math.min(tempPolicy.max_accounts, 2)})`);
     const lifecycle = await runWithTempAccounts(
       {
-        scope,
+        scope: activeScope,
         policy: tempPolicy,
         ...(opts.tempAuthTransport !== undefined ? { transport: opts.tempAuthTransport } : {}),
         ...(opts.tempAuthResolveHost !== undefined ? { resolveHost: opts.tempAuthResolveHost } : {}),
@@ -710,11 +758,11 @@ export async function runBigModeAudit(opts: AuditCommandOptions): Promise<BigMod
       },
       async (accounts, roles) => {
         const config = buildTempAccountIsolationConfig(targetOrigin, assessment.protectedRoutes, roles, accounts);
-        const ledger = createLedger(scope, { dir: evidenceDir });
-        const recorder = createRecorder(guard, ledger);
+        const ledger = createLedger(activeScope, { dir: evidenceDir });
+        const recorder = createRecorder(activeGuard, ledger);
         const redactor = createRedactor();
         const report = await runIsolation({
-          guard,
+          guard: activeGuard,
           recorder,
           redactor,
           config,
@@ -768,14 +816,14 @@ export async function runBigModeAudit(opts: AuditCommandOptions): Promise<BigMod
   if (runMassAssign) {
     if (isolationPath === undefined) {
       skipped.push("mass-assignment (requires --isolation <file>)");
-    } else if (!scope.allowed_actions.includes("canary_write")) {
+    } else if (!activeScope.allowed_actions.includes("canary_write")) {
       skipped.push("mass-assignment (scope does not allow canary_write)");
     } else {
       const maPath = `${base}.mass-assignment.json`;
       await runPhase("mass-assignment", async () => {
         const maArgs = [isolationPath!, "--out", maPath];
         if (artifacts["anon"]) maArgs.push("--anon-report", artifacts["anon"]);
-        await massAssignmentCommand(scope, scopePath, guard, maArgs, say);
+        await massAssignmentCommand(activeScope, scopePath, activeGuard, maArgs, say);
         if (existsSync(maPath)) {
           artifacts["mass-assignment"] = maPath;
           reportArgs.push("--mass-assignment", maPath);
@@ -813,10 +861,10 @@ export async function runBigModeAudit(opts: AuditCommandOptions): Promise<BigMod
   const jsonReportPath = format === "json" ? reportPath : `${base}.report.json`;
   if (format !== "json") {
     const jsonArgs = reportArgs.filter((x, idx) => !(x === "--format" || (idx > 0 && reportArgs[idx - 1] === "--format") || x === "--out" || (idx > 0 && reportArgs[idx - 1] === "--out")));
-    await reportCommand(scope, scopePath, [...jsonArgs, "--format", "json", "--out", jsonReportPath], () => undefined, reportMeta);
+    await reportCommand(activeScope, scopePath, [...jsonArgs, "--format", "json", "--out", jsonReportPath], () => undefined, reportMeta);
     artifacts["reportJson"] = jsonReportPath;
   }
-  await reportCommand(scope, scopePath, reportArgs, say, reportMeta);
+  await reportCommand(activeScope, scopePath, reportArgs, say, reportMeta);
   artifacts["report"] = reportPath;
 
   let reportSummary: BigModeRunResult["reportSummary"];
@@ -851,6 +899,12 @@ export async function runBigModeAudit(opts: AuditCommandOptions): Promise<BigMod
     stackDetection,
     conditionalAuth,
     firebaseAssessment,
+    firstPartyAdded,
+    identifierExposure: {
+      totalIdentifiers: idorReport.totalIdentifiers,
+      predictableCount: idorReport.predictableCount,
+      byKind: idorReport.byKind,
+    },
     nextSteps,
     ...(reportSummary !== undefined ? { reportSummary } : {}),
   };
