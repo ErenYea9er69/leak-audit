@@ -45,8 +45,6 @@ export interface AnonOptions {
   safePostRpcs?: readonly string[];
   /** Also try a built-in list of common table names that the code does not mention. Off by default: it costs one request per name. */
   guessTables?: boolean;
-  /** Optional restricted set for quick mode; defaults to COMMON_TABLES. */
-  guessTableNames?: readonly string[];
   /** Most tables asked about because the server suggested them in an error. Default 10. */
   maxHintFollowups?: number;
   now?: () => number;
@@ -265,7 +263,7 @@ export async function runAnon(opts: AnonOptions): Promise<AnonReport> {
       let tried = 0;
       let notFound = 0;
       let stoppedEarly: string | undefined;
-      for (const name of opts.guessTableNames ?? COMMON_TABLES) {
+      for (const name of COMMON_TABLES) {
         if (asked(name)) continue;
         if (f.remaining() <= 0) {
           stoppedEarly = "request budget";

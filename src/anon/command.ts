@@ -6,17 +6,20 @@ import { createLedger } from "../ledger.js";
 import { createRecorder } from "../recorder.js";
 import { createRedactor } from "../redact.js";
 import { ReconAbort } from "../recon/fetcher.js";
-import { summarize, writeInventoryFile } from "../recon/inventory.js";
+import { summarize, writeInventoryFile, type Handoff, type Inventory } from "../recon/inventory.js";
 import { runRecon } from "../recon/recon.js";
 import type { Scope } from "../scope.js";
+import { VERSION } from "../version.js";
 import { analyzeSqlFiles } from "../internals/sql.js";
 import { analyzeLiveCatalog, type LiveCatalogSnapshot } from "../internals/catalog.js";
 import type { SqlFileInput } from "../internals/types.js";
+import { readValidatedPublishableKey, validateSupabaseProjectUrl } from "./key-env.js";
 import { summarizeAnon, writeAnonReportFile } from "./report.js";
 import { runAnon } from "./run.js";
 
-// `stranger-test anon`: recon, then the anonymous-access test, in one process. They share one process because the
-// publishable key travels from the first to the second in memory only; the inventory on disk holds a fingerprint, not the key.
+// `stranger-test anon`: Big Mode anonymous-access check.
+// Runs recon + anon in one process so publishable keys stay in memory only (disk inventory holds fingerprints).
+// Also supports direct Supabase backend checks via --anon-key-env NAME without requiring a separate mode.
 
 const out = (line: string): void => void process.stdout.write(`${line}\n`);
 
@@ -27,6 +30,7 @@ function intFlag(name: string, v: string | undefined, min: number, max: number):
 
 export const ANON_USAGE = `  stranger-test anon <scope.json> <https-url> [--max-requests N] [--recon-requests N]
                                               [--table <name>]... [--guess-tables] [--endpoints]
+                                              [--anon-key-env NAME] [--supabase <ref>]
                                               [--sql <file-or-dir>]... [--catalog <json>]
                                               [--no-exposure] [--no-source-maps]
                                               [--out <file>] [--inventory-out <file>]`;
@@ -36,9 +40,8 @@ export const ANON_DESCRIPTION = `anon      Run recon, then ask each backend tabl
           bounded POST selecting __typename only, with a limit of 1. RPC POST runs only when the owner scope allowlists the name and
           SQL/catalog evidence proves STABLE or IMMUTABLE plus a set-returning function. Server Actions remain untested.
           Reports per-resource evidence, never row values, and a curl reproduction. A rejected key stops the run.
-          --table adds a known table; --guess-tables tries a bounded list of common names. --endpoints opts into app/Edge
-          route GETs. --sql and --catalog supply function volatility evidence for safe RPC POST probes. Known-table coverage
-          counts names discovered in code/--table, not the full deployed schema. --recon-requests and --max-requests cap work.`;
+          --anon-key-env supplies a validated publishable Supabase key (secret keys and user tokens are refused) for direct
+          Supabase checks inside Big Mode. --table adds a known table; --guess-tables tries common table names.`;
 
 const MAX_INPUT_BYTES = 16 * 1024 * 1024;
 const MAX_INPUT_FILES = 500;
@@ -75,6 +78,63 @@ function readCatalog(path: string): LiveCatalogSnapshot {
   catch (e) { throw new UsageError(`live catalog is not valid JSON: ${(e as Error).message}`); }
 }
 
+function buildDirectSupabaseInput(
+  ref: string,
+  origin: string,
+  key: { value: string; format: "sb_publishable" | "jwt"; fingerprint: string; envName: string },
+  nowMs: number,
+): { inventory: Inventory; handoff: Handoff } {
+  const inventory: Inventory = {
+    schema: 1,
+    tool: `stranger-test ${VERSION}`,
+    target: { url: origin, host: new URL(origin).hostname },
+    startedAt: new Date(nowMs).toISOString(),
+    finishedAt: new Date(nowMs).toISOString(),
+    complete: false,
+    requests: { attempted: 0, cap: 0, skipped: {} },
+    page: { url: origin, status: null, contentType: "", redirects: 0 },
+    stack: [],
+    backends: {
+      supabase: [{
+        ref,
+        url: origin,
+        customDomainSuspected: false,
+        scope: "in_scope",
+        pairing: ["only-project"],
+        refMismatch: false,
+        publishableKeys: [{
+          format: key.format,
+          class: "publishable",
+          fingerprint: key.fingerprint,
+          length: key.value.length,
+          where: `environment variable ${key.envName}`,
+        }],
+      }],
+      firebase: [],
+      apis: [],
+    },
+    thirdPartyKeys: [],
+    secretClassKeys: [],
+    otherJwtCount: 0,
+    scripts: { fetched: [], notFetched: [], externalHosts: [] },
+    sourceMaps: [],
+    routes: { pages: [], apiPaths: [], serverActions: [], graphql: [], robotsDisallow: [], sitemap: { urls: 0, samePathCount: 0, foreignHosts: 0 } },
+    resources: [],
+    exposure: [],
+    notTested: [
+      "Direct Supabase backend check did not crawl an application frontend or browser traffic.",
+      "Any common table names tried via --guess-tables remain labelled as guesses until verified by SQL/catalog evidence.",
+      "No deployed schema inventory, Storage bucket list, or Edge Function list was crawled from frontend code.",
+    ],
+  };
+  const handoff: Handoff = {
+    supabase: [{ ref, url: origin, keys: [{ value: key.value, format: key.format, fingerprint: key.fingerprint }], scope: "in_scope" }],
+    firebase: [],
+    apiBases: [],
+  };
+  return { inventory, handoff };
+}
+
 export async function anonCommand(scope: Scope, scopePath: string, guard: Guard, args: string[], say: (line: string) => void = out): Promise<number> {
   const [url, ...flags] = args;
   if (url === undefined || url.startsWith("--")) throw new UsageError("anon needs <scope.json> <https-url>");
@@ -87,6 +147,8 @@ export async function anonCommand(scope: Scope, scopePath: string, guard: Guard,
   const anon: { maxRequests?: number; endpoints?: boolean; guessTables?: boolean; extraTables: string[]; safePostRpcs?: string[] } = { extraTables: [] };
   const sqlPaths: string[] = [];
   let catalogPath: string | undefined;
+  let anonKeyEnv: string | undefined;
+  let supabaseRef: string | undefined;
   let outPath = `${resolve(scopePath)}.anon.json`;
   let inventoryPath = `${resolve(scopePath)}.inventory.json`;
   for (let i = 0; i < flags.length; i++) {
@@ -97,7 +159,15 @@ export async function anonCommand(scope: Scope, scopePath: string, guard: Guard,
     else if (f === "--no-source-maps") recon.skipSourceMaps = true;
     else if (f === "--max-requests") anon.maxRequests = intFlag(f, flags[++i], 1, 2000);
     else if (f === "--recon-requests") recon.maxRequests = intFlag(f, flags[++i], 1, 2000);
-    else if (f === "--sql") {
+    else if (f === "--anon-key-env") {
+      const v = flags[++i];
+      if (v === undefined || !/^[A-Z_][A-Z0-9_]{0,127}$/.test(v)) throw new UsageError("--anon-key-env needs an uppercase environment variable name");
+      anonKeyEnv = v;
+    } else if (f === "--supabase") {
+      const v = flags[++i];
+      if (v === undefined || !/^[a-z]{20}$/.test(v)) throw new UsageError("--supabase must be a 20-letter lowercase project ref");
+      supabaseRef = v;
+    } else if (f === "--sql") {
       const v = flags[++i];
       if (v === undefined || v === "") throw new UsageError("--sql needs a file or directory");
       sqlPaths.push(v);
@@ -137,25 +207,62 @@ export async function anonCommand(scope: Scope, scopePath: string, guard: Guard,
   const recorder = createRecorder(guard, ledger);
   const redactor = createRedactor({ extraTerms: [scope.authorization.owner_name, scope.emergency_contact.name] });
 
-  let recced;
-  try {
-    recced = await runRecon({ guard, recorder, redactor, target: url, ...recon });
-  } catch (e) {
-    if (e instanceof ReconAbort) throw new StrangerTestError(e.code, e.message);
-    throw e;
-  }
-  writeInventoryFile(inventoryPath, recced.inventory);
-  say(summarize(recced.inventory));
-  say(`inventory  ${inventoryPath}`);
-  if (!recced.inventory.complete) {
-    // Evidence and limits are not bargained with: a recon that stopped early is not a basis for a clean-looking Stranger Test.
-    say("recon stopped early, so the anonymous-access test was not run");
-    return ExitCode[recced.inventory.aborted?.code as keyof typeof ExitCode] ?? ExitCode.INTERNAL;
+  const parsedUrl = new URL(url);
+  const isDirectSupabaseUrl = /^[a-z]{20}\.supabase\.co$/.test(parsedUrl.hostname.toLowerCase());
+  let inventory: Inventory;
+  let handoff: Handoff;
+
+  if (isDirectSupabaseUrl && anonKeyEnv !== undefined) {
+    const validated = validateSupabaseProjectUrl(url);
+    if (!scope.targets.supabase_projects.includes(validated.ref)) {
+      throw new UsageError(`Supabase project ${validated.ref} is not listed in ${resolve(scopePath)}; update the scope first`);
+    }
+    const envKey = readValidatedPublishableKey(validated.ref, anonKeyEnv);
+    const direct = buildDirectSupabaseInput(validated.ref, validated.origin, envKey, Date.now());
+    inventory = direct.inventory;
+    handoff = direct.handoff;
+    writeInventoryFile(inventoryPath, inventory);
+    say(`supabase   direct Big Mode check for ${validated.ref} using validated key from ${anonKeyEnv}`);
+  } else {
+    let recced;
+    try {
+      recced = await runRecon({ guard, recorder, redactor, target: url, ...recon });
+    } catch (e) {
+      if (e instanceof ReconAbort) throw new StrangerTestError(e.code, e.message);
+      throw e;
+    }
+    inventory = recced.inventory;
+    handoff = recced.handoff;
+    writeInventoryFile(inventoryPath, inventory);
+    say(summarize(inventory));
+    say(`inventory  ${inventoryPath}`);
+    if (!inventory.complete) {
+      say("recon stopped early, so the anonymous-access test was not run");
+      return ExitCode[inventory.aborted?.code as keyof typeof ExitCode] ?? ExitCode.INTERNAL;
+    }
+
+    if (anonKeyEnv !== undefined) {
+      const targetRef = supabaseRef ?? scope.targets.supabase_projects[0] ?? inventory.backends.supabase.find((p) => p.scope === "in_scope")?.ref;
+      if (targetRef === undefined) {
+        throw new UsageError("--anon-key-env requires an in-scope Supabase project (--supabase <ref> or in scope.targets.supabase_projects)");
+      }
+      if (!scope.targets.supabase_projects.includes(targetRef)) {
+        throw new UsageError(`Supabase project ${targetRef} is not listed in ${resolve(scopePath)}; update the scope first`);
+      }
+      const envKey = readValidatedPublishableKey(targetRef, anonKeyEnv);
+      const existing = handoff.supabase.find((p) => p.ref === targetRef);
+      const entry = { value: envKey.value, format: envKey.format, fingerprint: envKey.fingerprint };
+      if (existing !== undefined) {
+        if (!existing.keys.some((k) => k.fingerprint === entry.fingerprint)) existing.keys.push(entry);
+      } else {
+        handoff.supabase.push({ ref: targetRef, url: `https://${targetRef}.supabase.co`, keys: [entry], scope: "in_scope" });
+      }
+    }
   }
 
   let report;
   try {
-    report = await runAnon({ guard, recorder, redactor, inventory: recced.inventory, handoff: recced.handoff, ledger, ...anon });
+    report = await runAnon({ guard, recorder, redactor, inventory, handoff, ledger, ...anon });
   } catch (e) {
     if (e instanceof ReconAbort) throw new StrangerTestError(e.code, e.message);
     throw e;
@@ -167,7 +274,6 @@ export async function anonCommand(scope: Scope, scopePath: string, guard: Guard,
   say(`evidence   ${ledger.dir} (run verify to check the ledger)`);
 
   if (report.aborted !== undefined) return ExitCode[report.aborted.code as keyof typeof ExitCode] ?? ExitCode.INTERNAL;
-  // Nothing was tested because the key was refused: exiting 0 would read as "a stranger can read nothing".
   const refused = report.projects.some((p) => p.keyControl?.status === "rejected") && report.summary.tested === 0;
   if (refused) throw new StrangerTestError("TRANSPORT", "the server rejected the publishable key, so nothing was read; the report says which project");
   return ExitCode.OK;

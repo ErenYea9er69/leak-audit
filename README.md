@@ -1,12 +1,14 @@
-# stranger-test
+# stranger-test (Big Mode)
 
-An evidence-led scanner for explicitly authorized application targets. It uses a scope file as the source of consent, applies request and rate limits through one network guard, records evidence locally, and masks credentials and returned values.
+An evidence-led, **Big Mode-only** security auditor and MCP server for explicitly authorized application targets. Every live check requires a real owner-approved `scope.json`, passes through one network guard with strict rate/request limits and a `STOP` kill switch, records evidence in a hash-chained ledger, and masks credentials and returned values.
+
+Quick mode and unverified self-check bypasses have been removed. All capabilities run exclusively through **Big Mode**, exposed via CLI, programmatic API, JSON-RPC 2.0 MCP server, and an AI-driven multi-step execution layer.
 
 ## Requirements
 
 - Node.js 20 or newer.
-- An owner-approved `scope.json` created with real contact and authorization details.
-- A staging target whenever possible.
+- An owner-approved `scope.json` created with real contact and authorization details (`stranger-test init`).
+- An LLM API key (`GROQ_API_KEY`, `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API_KEY`, or `LLM_API_KEY`) when running the AI-driven execution loop (`agent` CLI or `ai_agent_run` MCP tool).
 
 ## Build and checks
 
@@ -15,27 +17,44 @@ npm ci
 npm test
 ```
 
-The test suite runs local contract checks and executes the live catalog query against a disposable embedded PostgreSQL database. It does not scan a target, simulate an HTTP response, or generate a target finding. A successful local test run proves build and local logic only. It does not prove a target is secure.
-
-## Quick Supabase read check
-
-Create a real scope file for the exact Supabase project. The scope must list the project ref and set `allowed_actions` to `read` only. Set the project's publishable key in the environment, then run:
-
-In PowerShell:
+## Big Mode CLI
 
 ```powershell
+# 1. Create a real owner-approved scope
+node .\dist\src\cli.js init https://staging.example.com --owner "Owner Name" --email owner@example.com --permission "SOW-2027-001" --environment staging
+
+# 2. Verify authorization, window, budget, and STOP kill switch
+node .\dist\src\cli.js validate .\scope.json
+
+# 3. Run the unified Big Mode audit
+node .\dist\src\cli.js audit .\scope.json --format json --out .\audit.json
+
+# 4. Run direct Supabase backend check inside Big Mode (optional env publishable key)
 $env:SUPABASE_PUBLISHABLE_KEY = "your real publishable key"
-node .\dist\src\cli.js quick .\scope.json https://your-project-ref.supabase.co
+node .\dist\src\cli.js audit .\scope.json --supabase abcdefghijklmnopqrst --anon-key-env SUPABASE_PUBLISHABLE_KEY --guess-tables
 ```
 
-For a legacy `anon` JWT, set `$env:SUPABASE_ANON_KEY` and pass `--anon-key-env SUPABASE_ANON_KEY`. The command refuses secret keys and authenticated-user tokens. It sends bounded read requests, with a maximum of one returned row per request. Common table names stay labelled as guesses. Quick mode does not claim a complete frontend or schema inventory.
+## MCP Server (stdio JSON-RPC 2.0)
 
-The `STOP` file next to the scope file stops further requests. Keep scope, key material, reports, and evidence directories out of source control.
+Start the Big Mode MCP server over stdio (supports both newline-delimited JSON and `Content-Length` framing):
+
+```powershell
+$env:STRANGER_TEST_MCP_TOKEN = "your-strong-session-token"
+node .\dist\src\cli.js mcp --require-auth --scope .\scope.json
+```
+
+All capabilities are exposed as typed MCP tools (`scope_init`, `scope_verify`, `guard_check`, `audit_big_mode`, `recon_scan`, `web_posture`, `auth_audit`, `dns_tls_audit`, `ai_mcp_audit`, `egress_audit`, `anon_access_check`, `isolation_check`, `mass_assignment_check`, `storage_audit`, `internals_audit`, `secrets_scan`, `deps_supply_chain`, `attack_plan_build`, `report_build`, `fix_plan`, `retest_diff`, `sarif_export`, `evidence_verify`, `evidence_purge`, and `ai_agent_run`).
+
+Pass the bearer token in `initialize` (`params._meta.authorization`) or per `tools/call` (`params._meta.authorization`). Every target-touching tool also enforces scope validation, engagement window checks, and the `STOP` kill switch.
+
+## AI-Driven Execution Layer
+
+```powershell
+node .\dist\src\cli.js agent .\scope.json --goal "Verify scope, scan provided repo files for secrets and dependencies, build a unified report, and summarize findings"
+```
+
+After every tool call, the AI analyzes the actual tool output inside `<tool_output>` untrusted-data boundaries, decides whether results are sufficient, whether more information or parameter adjustments are needed, blocks duplicate calls, enforces non-retryable auth/kill-switch stops, and returns progress events, tool results, errors, and a grounded final summary.
 
 ## Live PostgreSQL catalog
 
-`src/internals/catalog.ts` exports `LIVE_CATALOG_SQL`. Run it manually against the approved staging database inside a read-only transaction. The output includes table/view/function ACLs and should be passed to `internals --catalog`. The tool cannot independently prove which database produced an operator-supplied snapshot.
-
-## Evidence status
-
-See `app-target.md`, `security-coverage-plan.md`, and `CANT.md`. A check that needs a target, a second account, GitHub access, an AI/MCP rig, or a payment test account stays blocked until its real inputs and authorization exist. No blocked check is counted as a pass.
+`src/internals/catalog.ts` exports `LIVE_CATALOG_SQL`. Run it manually against the approved staging database inside a read-only transaction and pass the output to `internals --catalog` (or the `internals_audit` MCP tool).

@@ -1,6 +1,7 @@
 import { readdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { ExitCode, UsageError } from "../errors.js";
+import { readValidatedPublishableKey } from "../anon/key-env.js";
 import type { Guard } from "../guard.js";
 import type { SqlFileInput } from "../internals/types.js";
 import { createLedger } from "../ledger.js";
@@ -94,7 +95,11 @@ export async function storageCommand(
 
   const sqlFiles = sqlPaths.flatMap(collectSql);
   const redactor = createRedactor({ extraTerms: [...ownerTerms] });
-  const anonKey = process.env[anonKeyEnv]?.trim() || undefined;
+  const rawAnonKey = process.env[anonKeyEnv]?.trim();
+  const anonKey =
+    rawAnonKey !== undefined && rawAnonKey.length > 0 && projectRef !== undefined
+      ? readValidatedPublishableKey(projectRef, anonKeyEnv).value
+      : rawAnonKey || undefined;
   const ledger = live !== undefined && projectRef !== undefined && buckets.length > 0 ? createLedger(live.scope, { dir: `${resolve(scopePath)}.evidence`, redactor }) : undefined;
   const recorder = live !== undefined && ledger !== undefined ? createRecorder(live.guard, ledger) : undefined;
   const report = await runStorage({
