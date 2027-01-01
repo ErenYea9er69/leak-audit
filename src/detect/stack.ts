@@ -67,6 +67,13 @@ export interface StackDetectionReport {
   limitations: string[];
 }
 
+function canonicalProviderId(rawName: string): string {
+  const n = rawName.toLowerCase();
+  if (n === "next.js" || n === "nextjs") return "nextjs";
+  if (n === "node.js" || n === "nodejs") return "nodejs";
+  return n.replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "");
+}
+
 class DetectionCollector {
   private readonly items = new Map<string, ProviderDetection>();
 
@@ -273,7 +280,7 @@ export function detectStackAndEnvironment(input: StackDetectionInput): StackDete
   }
   if (inv) {
     for (const d of inv.stack.filter((s) => s.category === "host")) {
-      const id = d.name.toLowerCase().replace(/[^a-z0-9]+/g, "_");
+      const id = canonicalProviderId(d.name);
       c.add("hosting", id, d.name, d.confidence === "high" ? "confirmed" : "probable", { source: "inventory", indicator: d.evidence[0] ?? d.name });
     }
     for (const d of inv.stack.filter((s) => s.category === "server" && !["vercel", "netlify", "cloudflare"].includes(s.name.toLowerCase()))) {
@@ -316,7 +323,7 @@ export function detectStackAndEnvironment(input: StackDetectionInput): StackDete
   }
   if (inv) {
     for (const d of inv.stack.filter((s) => s.category === "framework")) {
-      const id = d.name.toLowerCase().replace(/[^a-z0-9]+/g, "_");
+      const id = canonicalProviderId(d.name);
       c.add("backend", id, d.name, d.confidence === "high" ? "confirmed" : "probable", { source: "inventory", indicator: d.evidence[0] ?? d.name });
     }
   }

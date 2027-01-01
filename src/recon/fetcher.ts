@@ -143,6 +143,7 @@ export function createFetcher(opts: FetcherOptions): Fetcher {
       const follow = o.follow ?? 0;
       const method = o.method;
       const hops: string[] = [];
+      const visited = new Set<string>([url]);
       let current = url;
       for (let hop = 0; hop <= follow; hop++) {
         const where = reach(current);
@@ -171,7 +172,10 @@ export function createFetcher(opts: FetcherOptions): Fetcher {
         const location = res.headers["location"];
         if (REDIRECTS.has(res.status) && hop < follow && location !== undefined) {
           const next = resolveUrl(location, current);
-          if (next === null) return { ok: true, got: { url: current, status: res.status, headers: res.headers, body: res.body, truncated: res.truncated, hops } };
+          if (next === null || visited.has(next)) {
+            return { ok: true, got: { url: current, status: res.status, headers: res.headers, body: res.body, truncated: res.truncated, hops } };
+          }
+          visited.add(next);
           hops.push(next);
           current = next;
           continue;

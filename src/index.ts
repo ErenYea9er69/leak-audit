@@ -183,15 +183,32 @@ export type { AgentEventType, AgentProgressEvent, AgentRunOptions, AgentRunResul
 export { AgentDecisionSchema, createLlmClient, extractJsonObject, parseAgentDecision, resolveLlmConfig } from "./agent/llm.js";
 export type { AgentDecision, LlmClient, LlmMessage, LlmProviderConfig, LlmResponse, ResolveLlmOptions } from "./agent/llm.js";
 export {
+  DEFAULT_FIRESTORE_COLLECTIONS,
+  assessFirebaseScope,
+  runFirebaseAudit,
+  summarizeFirebaseAudit,
+} from "./firebase/audit.js";
+export type {
+  FirebaseAuditOptions,
+  FirebaseAuditReport,
+  FirebaseCheckResult,
+  FirebaseProjectAssessment,
+  FirebaseScopeAssessment,
+} from "./firebase/audit.js";
+export {
   TempAuthConfigFileSchema,
   buildTempAccountIsolationConfig,
+  classifyAccessResponse,
   detectAuthRequirement,
+  hasWafChallengeHeaders,
   loadTempAuthConfig,
   resolveClientEnvTokens,
   runWithTempAccounts,
   summarizeConditionalAuth,
 } from "./auth/conditional.js";
 export type {
+  AccessClassification,
+  AccessClassificationEntry,
   AuthDetectionInput,
   AuthRequirementAssessment,
   CleanupReport,

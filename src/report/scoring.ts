@@ -49,6 +49,10 @@ export function scoreSeverity(input: {
 }
 
 export function cweForPhaseCode(phase: ReportFinding["phase"], code: string): string {
+  if (phase === "firebase") {
+    if (code.includes("bucket")) return "CWE-538";
+    return "CWE-862";
+  }
   if (phase === "anon") return "CWE-862"; // Missing Authorization
   if (phase === "isolation") {
     if (code === "vertical_privilege") return "CWE-269"; // Improper Privilege Management

@@ -18,14 +18,31 @@ export function renderMarkdown(r: AuditReport): string {
   lines.push(``);
   lines.push(`## Executive Summary`);
   lines.push(``);
+  lines.push(`**Audit Status:** \`${r.auditStatus.toUpperCase()}\` · **Auth Requirement:** \`${r.authRequirement}\``);
+  lines.push(``);
   lines.push(`**${r.executiveSummary.headline}**`);
   lines.push(``);
+  lines.push(`- Confirmed vulnerabilities (PROVEN): **${r.checkBreakdown.confirmedVulnerabilities}**`);
+  lines.push(`- Unverified potential findings (TRACED/LEAD/UNVERIFIED): **${r.checkBreakdown.unverifiedPotentialFindings}**`);
   lines.push(`- Stranger-readable resources: **${r.executiveSummary.strangerCanRead}**`);
   lines.push(`- Cross-account / tenant leaks: **${r.executiveSummary.crossAccountLeaks}**`);
   lines.push(`- Mass-assignment vulnerabilities: **${r.executiveSummary.massAssignmentVulns}**`);
   lines.push(`- Exposed secrets: **${r.executiveSummary.exposedSecrets}**`);
   lines.push(``);
   lines.push(`**Business impact:** ${r.executiveSummary.businessImpact}`);
+  lines.push(``);
+  lines.push(`## Check Breakdown`);
+  lines.push(``);
+  lines.push(`- **Completed checks (${r.checkBreakdown.completedChecks.length}):** ${r.checkBreakdown.completedChecks.length > 0 ? r.checkBreakdown.completedChecks.join(", ") : "none"}`);
+  lines.push(`- **Failed checks (${r.checkBreakdown.failedChecks.length}):** ${r.checkBreakdown.failedChecks.length > 0 ? r.checkBreakdown.failedChecks.join(", ") : "none"}`);
+  lines.push(`- **Blocked checks (${r.checkBreakdown.blockedChecks.length}):** ${r.checkBreakdown.blockedChecks.length > 0 ? r.checkBreakdown.blockedChecks.join(", ") : "none"}`);
+  lines.push(`- **Checks not performed (${r.checkBreakdown.notPerformedChecks.length}):** ${r.checkBreakdown.notPerformedChecks.length > 0 ? r.checkBreakdown.notPerformedChecks.join(", ") : "none"}`);
+  if (r.nextSteps.length > 0) {
+    lines.push(``);
+    lines.push(`## Next Steps`);
+    lines.push(``);
+    for (const s of r.nextSteps) lines.push(`- ${s}`);
+  }
   lines.push(``);
   lines.push(`## Findings (${r.counts.total})`);
   lines.push(``);
@@ -123,8 +140,11 @@ pre { background: #f4f4f4; padding: .75rem; border-radius: 4px; overflow-x: auto
 <p>Generated: ${escHtml(r.generatedAt)} &middot; Tool: ${escHtml(r.tool)}</p>
 <div class="summary">
 <h2>Executive Summary</h2>
+<p><strong>Audit Status:</strong> <code>${escHtml(r.auditStatus.toUpperCase())}</code> &middot; <strong>Auth Requirement:</strong> <code>${escHtml(r.authRequirement)}</code></p>
 <p><strong>${escHtml(r.executiveSummary.headline)}</strong></p>
 <ul>
+<li>Confirmed vulnerabilities (PROVEN): <strong>${r.checkBreakdown.confirmedVulnerabilities}</strong></li>
+<li>Unverified potential findings (TRACED/LEAD/UNVERIFIED): <strong>${r.checkBreakdown.unverifiedPotentialFindings}</strong></li>
 <li>Stranger-readable resources: <strong>${r.executiveSummary.strangerCanRead}</strong></li>
 <li>Cross-account / tenant leaks: <strong>${r.executiveSummary.crossAccountLeaks}</strong></li>
 <li>Mass-assignment vulnerabilities: <strong>${r.executiveSummary.massAssignmentVulns}</strong></li>
@@ -132,6 +152,14 @@ pre { background: #f4f4f4; padding: .75rem; border-radius: 4px; overflow-x: auto
 </ul>
 <p><strong>Business impact:</strong> ${escHtml(r.executiveSummary.businessImpact)}</p>
 </div>
+<h2>Check Breakdown</h2>
+<ul>
+<li><strong>Completed (${r.checkBreakdown.completedChecks.length}):</strong> ${escHtml(r.checkBreakdown.completedChecks.join(", ") || "none")}</li>
+<li><strong>Failed (${r.checkBreakdown.failedChecks.length}):</strong> ${escHtml(r.checkBreakdown.failedChecks.join(", ") || "none")}</li>
+<li><strong>Blocked (${r.checkBreakdown.blockedChecks.length}):</strong> ${escHtml(r.checkBreakdown.blockedChecks.join(", ") || "none")}</li>
+<li><strong>Not Performed (${r.checkBreakdown.notPerformedChecks.length}):</strong> ${escHtml(r.checkBreakdown.notPerformedChecks.join(", ") || "none")}</li>
+</ul>
+${r.nextSteps.length > 0 ? `<h2>Next Steps</h2><ul>${r.nextSteps.map((s) => `<li>${escHtml(s)}</li>`).join("\n")}</ul>` : ""}
 <h2>Findings (${r.counts.total})</h2>
 <table>
 <thead><tr><th>ID</th><th>Severity</th><th>Grade</th><th>CWE</th><th>Object</th><th>Title</th></tr></thead>

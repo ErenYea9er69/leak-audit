@@ -171,6 +171,7 @@ export function createGuard(scope: Scope, opts: GuardOptions = {}): Guard {
   const canary = new Set<string>(scope.canary_tables);
   const readOnlyPostRpcs = new Set<string>((scope.read_only_post_rpcs ?? []).map((r) => r.toLowerCase()));
   const projectHosts = scope.targets.supabase_projects.map((ref) => `${ref}.supabase.co`);
+  const firebaseProjects = new Set<string>(scope.targets.firebase_projects ?? []);
   const hostPatterns = [...scope.targets.hosts, ...projectHosts];
   const apiBases = scope.targets.api_bases.map((b) => new URL(b));
   const minIntervalMs = Math.ceil(1000 / scope.limits.max_requests_per_second);
@@ -236,8 +237,30 @@ export function createGuard(scope: Scope, opts: GuardOptions = {}): Guard {
     }
   }
 
+  function isFirebaseTargetInScope(u: URL): boolean {
+    if (firebaseProjects.size === 0) return false;
+    const host = u.hostname.toLowerCase();
+    if (host === "firestore.googleapis.com") {
+      const m = /^\/v1\/projects\/([a-z0-9-]+)\/databases\/\(default\)\/documents(?:\/|$)/i.exec(u.pathname);
+      return m !== null && firebaseProjects.has(m[1]!.toLowerCase());
+    }
+    if (host === "firebasestorage.googleapis.com") {
+      const m = /^\/v0\/b\/([^/]+)\/o(?:\/|$)/i.exec(u.pathname);
+      if (m === null) return false;
+      const bucket = decodeURIComponent(m[1]!).toLowerCase();
+      for (const proj of firebaseProjects) {
+        if (bucket === proj || bucket === `${proj}.appspot.com` || bucket === `${proj}.firebasestorage.app`) {
+          return true;
+        }
+      }
+      return false;
+    }
+    return false;
+  }
+
   function assertInTargets(u: URL): void {
     if (hostPatterns.some((p) => hostMatches(u.hostname, p))) return;
+    if (isFirebaseTargetInScope(u)) return;
     const withinBase = apiBases.some((b) => {
       if (u.origin !== b.origin) return false;
       const prefix = b.pathname.endsWith("/") ? b.pathname : `${b.pathname}/`;

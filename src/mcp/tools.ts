@@ -23,6 +23,7 @@ import { writeIsolationReportFile } from "../isolation/report.js";
 import { fileBudget } from "../budget.js";
 import { detectStackAndEnvironment, summarizeStackDetection } from "../detect/stack.js";
 import type { DnsSnapshot } from "../dns/types.js";
+import { assessFirebaseScope, runFirebaseAudit, summarizeFirebaseAudit } from "../firebase/audit.js";
 import { depsCommand } from "../deps/command.js";
 import { dnsCommand } from "../dns/command.js";
 import { egressCommand } from "../egress/command.js";
@@ -290,7 +291,13 @@ export function buildBigModeTools(): McpToolDefinition[] {
           args: cliArgs,
           say,
         });
-        return { ok: true, mode: "big_mode", ...result, logs: logs.slice(-40) };
+        return {
+          ok: result.auditStatus === "completed",
+          assessmentComplete: result.auditStatus === "completed",
+          mode: "big_mode",
+          ...result,
+          logs: logs.slice(-40),
+        };
       },
     }),
 
@@ -805,10 +812,26 @@ export function buildBigModeTools(): McpToolDefinition[] {
         const targetUrl = resolveTargetUrlFromScope(loaded.scope, args.target_url);
         const inventory = args.inventory_path ? (readJsonIfExists(resolve(args.inventory_path)) as Inventory | undefined) : undefined;
         const dnsSnapshot = args.dns_snapshot_path ? (readJsonIfExists(resolve(args.dns_snapshot_path)) as DnsSnapshot | undefined) : undefined;
-        const readList = (paths: string[]) => paths.map((p) => ({ name: p, content: readFileSync(resolve(p), "utf8") }));
+        const readList = (paths: string[]) =>
+          paths.map((p) => {
+            const content = readFileSync(resolve(p), "utf8");
+            if (Buffer.byteLength(content, "utf8") > 8 * 1024 * 1024) {
+              throw new UsageError(`file ${p} exceeds 8 MiB limit for stack detection`);
+            }
+            return { name: p, content: content.replace(/^\uFEFF/, "") };
+          });
+        const derivedHeaders = args.headers ?? (
+          inventory?.page.headerNames !== undefined
+            ? Object.fromEntries(
+                inventory.page.headerNames
+                  .filter((n) => n !== "x-vercel-cache" && n !== "x-vercel-env" && n !== "strict-transport-security")
+                  .map((n) => [n, "present"]),
+              )
+            : undefined
+        );
         const report = detectStackAndEnvironment({
           targetUrl,
-          ...(args.headers !== undefined ? { headers: args.headers } : {}),
+          ...(derivedHeaders !== undefined ? { headers: derivedHeaders } : {}),
           ...(args.html_snippet !== undefined ? { html: args.html_snippet } : {}),
           ...(inventory !== undefined ? { inventory } : {}),
           ...(dnsSnapshot !== undefined ? { dnsSnapshot } : {}),
@@ -861,9 +884,99 @@ export function buildBigModeTools(): McpToolDefinition[] {
     }),
 
     defineTool({
+      name: "scope_authorize_firebase",
+      title: "Authorize Firebase Project in Scope",
+      description: "Explicitly expand an existing scope.json to authorize safe, read-only checks against a named Firebase project ID (Firestore pageSize=1 and Storage maxResults=1). Requires explicit authorized: true confirmation.",
+      requiresSessionAuth: true,
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
+      schema: z.strictObject({
+        scope_path: scopePathField.optional(),
+        project_id: z.string().regex(/^[a-z0-9][a-z0-9-]{4,30}$/, "Firebase project ID"),
+        authorized: z.literal(true).describe("Explicit confirmation authorizing read-only checks against this Firebase project"),
+      }),
+      async execute(args, ctx) {
+        const scopePath = resolveScopeArg(args.scope_path, ctx);
+        const raw = JSON.parse(readFileSync(scopePath, "utf8")) as {
+          targets?: { hosts?: string[]; api_bases?: string[]; supabase_projects?: string[]; firebase_projects?: string[] };
+          [k: string]: unknown;
+        };
+        const current = raw.targets?.firebase_projects ?? [];
+        const normalized = args.project_id.toLowerCase();
+        const updated = [...new Set([...current, normalized])];
+        raw.targets = {
+          hosts: raw.targets?.hosts ?? [],
+          api_bases: raw.targets?.api_bases ?? [],
+          supabase_projects: raw.targets?.supabase_projects ?? [],
+          firebase_projects: updated,
+        };
+        parseScope(raw);
+        writeJsonAtomic(scopePath, raw);
+        const verified = verifyScopeAuthorization(scopePath, {
+          requireOpenWindow: false,
+          requireNotKilled: false,
+          ...(ctx.guardOptions !== undefined ? { guardOptions: ctx.guardOptions } : {}),
+        });
+        ctx.bindScope(verified.summary);
+        return {
+          ok: true,
+          scopePath,
+          authorizedFirebaseProject: normalized,
+          firebaseProjects: verified.summary.targets.firebaseProjects,
+        };
+      },
+    }),
+
+    defineTool({
+      name: "firebase_audit",
+      title: "Audit Authorized Firebase Project",
+      description: "Run safe, non-destructive read-only Firestore (pageSize=1) and Firebase Storage listing (maxResults=1) checks. Refuses unless project_id is explicitly authorized in scope.targets.firebase_projects. Never treats a public project ID or browser API key as a vulnerability by itself.",
+      requiresSessionAuth: true,
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+      schema: z.strictObject({
+        scope_path: scopePathField.optional(),
+        project_id: z.string().regex(/^[a-z0-9][a-z0-9-]{4,30}$/, "Firebase project ID").optional(),
+        storage_bucket: z.string().min(3).max(120).optional(),
+        collections: z.array(z.string().regex(/^[A-Za-z0-9_-]{1,64}$/)).max(15).default([]),
+        inventory_path: z.string().min(1).optional(),
+        max_requests: z.number().int().min(1).max(25).default(12),
+        out_path: z.string().min(1).optional(),
+      }),
+      async execute(args, ctx) {
+        const verified = verifyScopeAuthorization(resolveScopeArg(args.scope_path, ctx), {
+          requireOpenWindow: true,
+          requireNotKilled: true,
+          ...(ctx.guardOptions !== undefined ? { guardOptions: ctx.guardOptions } : {}),
+        });
+        const inventory = args.inventory_path ? (readJsonIfExists(resolve(args.inventory_path)) as Inventory | undefined) : undefined;
+        const assessment = assessFirebaseScope(inventory, verified.scope);
+        const projectId = args.project_id?.toLowerCase() ?? verified.scope.targets.firebase_projects[0] ?? assessment.projects[0]?.projectId;
+        if (!projectId) {
+          return { ok: true, status: "not_detected", assessment };
+        }
+        const storageBucket = args.storage_bucket ?? assessment.projects.find((p) => p.projectId.toLowerCase() === projectId)?.storageBucket;
+        const ledger = createLedger(verified.scope, { dir: verified.evidenceDir });
+        const recorder = createRecorder(verified.guard, ledger);
+        const redactor = createRedactor();
+        const report = await runFirebaseAudit({
+          scope: verified.scope,
+          guard: verified.guard,
+          recorder,
+          redactor,
+          projectId,
+          ...(storageBucket !== undefined ? { storageBucket } : {}),
+          ...(args.collections.length > 0 ? { collections: args.collections } : {}),
+          maxRequests: args.max_requests,
+        });
+        const outPath = resolve(args.out_path ?? `${verified.scopePath}.firebase.${projectId}.json`);
+        writeJsonAtomic(outPath, report);
+        return { ok: true, outPath, summary: summarizeFirebaseAudit(report), report };
+      },
+    }),
+
+    defineTool({
       name: "report_build",
       title: "Build Unified Audit Report",
-      description: "Merge phase JSON outputs into a single redacted AuditReport (JSON, Markdown, or HTML) with severity caps, CWEs, and chained key+DB correlation.",
+      description: "Merge phase JSON outputs into a single redacted AuditReport (JSON, Markdown, or HTML) with explicit auditStatus, check breakdown, confirmed vs unverified findings, severity caps, CWEs, and next steps.",
       requiresSessionAuth: true,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true },
       schema: z.strictObject({
@@ -881,6 +994,14 @@ export function buildBigModeTools(): McpToolDefinition[] {
         dns: z.string().min(1).optional(),
         ai: z.string().min(1).optional(),
         egress: z.string().min(1).optional(),
+        firebase: z.string().min(1).optional(),
+        audit_status: z.enum(["completed", "partial", "blocked", "failed"]).optional(),
+        auth_requirement: z.enum(["required", "not_required", "unknown"]).optional(),
+        completed_checks: z.array(z.string()).optional(),
+        failed_checks: z.array(z.string()).optional(),
+        blocked_checks: z.array(z.string()).optional(),
+        not_performed_checks: z.array(z.string()).optional(),
+        next_steps: z.array(z.string()).optional(),
         format: z.enum(["json", "md", "html"]).default("json"),
         out_path: z.string().min(1).optional(),
       }),
@@ -902,12 +1023,21 @@ export function buildBigModeTools(): McpToolDefinition[] {
           ["--dns", args.dns],
           ["--ai", args.ai],
           ["--egress", args.egress],
+          ["--firebase", args.firebase],
         ];
         for (const [flag, value] of mapping) {
           if (value !== undefined) cliArgs.push(flag, value);
         }
         const { logs, say } = makeLogCollector("report_build", ctx);
-        await reportCommand(loaded.scope, loaded.scopePath, cliArgs, say);
+        await reportCommand(loaded.scope, loaded.scopePath, cliArgs, say, {
+          ...(args.audit_status !== undefined ? { auditStatus: args.audit_status } : {}),
+          ...(args.auth_requirement !== undefined ? { authRequirement: args.auth_requirement } : {}),
+          ...(args.completed_checks !== undefined ? { completedChecks: args.completed_checks } : {}),
+          ...(args.failed_checks !== undefined ? { failedChecks: args.failed_checks } : {}),
+          ...(args.blocked_checks !== undefined ? { blockedChecks: args.blocked_checks } : {}),
+          ...(args.not_performed_checks !== undefined ? { notPerformedChecks: args.not_performed_checks } : {}),
+          ...(args.next_steps !== undefined ? { nextSteps: args.next_steps } : {}),
+        });
         return { ok: true, reportPath: outPath, report: args.format === "json" ? readJsonIfExists(outPath) : undefined, logs };
       },
     }),
@@ -1072,30 +1202,51 @@ export function buildBigModeTools(): McpToolDefinition[] {
         const web = args.web_report_path
           ? (readJsonIfExists(resolve(args.web_report_path)) as { observations?: Array<{ path: string; headStatus: number | null; optionsStatus: number | null; headerNames?: string[] }> } | undefined)
           : undefined;
+        const invWafObservations = inventory?.blockedByWaf
+          ? [{
+              path: new URL(inventory.page.url.startsWith("http") ? inventory.page.url : `${targetOrigin}${inventory.page.url.startsWith("/") ? "" : "/"}${inventory.page.url}`).pathname,
+              headStatus: inventory.page.status,
+              optionsStatus: null,
+              headerNames: inventory.page.headerNames ?? [],
+            }]
+          : [];
+        const webObservations = [...(web?.observations ?? []), ...invWafObservations];
         const assessment = detectAuthRequirement({
           targetOrigin,
           ...(inventory !== undefined ? { inventory } : {}),
           ...(anon !== undefined ? { anon } : {}),
-          ...(web?.observations !== undefined ? { webObservations: web.observations } : {}),
+          ...(webObservations.length > 0 ? { webObservations } : {}),
         });
         const envRoles = Object.keys(resolveClientEnvTokens());
         const tempPolicy = args.temp_auth_config_path
           ? loadTempAuthConfig(args.temp_auth_config_path)
           : verified.scope.temp_accounts;
         const tempAuthorized = verified.scope.allowed_actions.includes("temp_account_test") && tempPolicy !== undefined;
-        const recommendedStrategy = !assessment.needsAuthentication
-          ? "not_needed"
-          : envRoles.length > 0
-            ? "client_credentials"
-            : tempAuthorized
-              ? "temp_accounts"
-              : "auth_required_not_authorized";
+        const firebaseAssessment = assessFirebaseScope(inventory, verified.scope);
+        const recommendedStrategy = assessment.wafChallengeDetected && assessment.authRequirement !== "required"
+          ? "blocked_by_waf"
+          : assessment.auditStatus === "degraded" && assessment.authRequirement === "unknown"
+            ? "unknown_server_error"
+            : assessment.authRequirement === "not_required"
+              ? "not_needed"
+              : envRoles.length > 0
+                ? "client_credentials"
+                : tempAuthorized
+                  ? "temp_accounts"
+                  : "auth_required_not_authorized";
         return {
           ok: true,
+          auditStatus: assessment.auditStatus,
+          authRequirement: assessment.authRequirement,
           assessment,
           clientEnvRolesAvailable: envRoles,
           tempAccountsAuthorized: tempAuthorized,
+          firebaseAssessment,
           recommendedStrategy,
+          nextSteps: [
+            ...assessment.nextSteps,
+            ...firebaseAssessment.projects.filter((p) => !p.authorizedInScope && p.authorizationPrompt).map((p) => p.authorizationPrompt!),
+          ],
         };
       },
     }),

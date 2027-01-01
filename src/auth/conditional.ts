@@ -12,6 +12,8 @@ import type { Inventory } from "../recon/inventory.js";
 import { isPublicAddress, resolveAll } from "../resolve.js";
 import { assertWindowOpen, engagementId, type Scope, type TempAccountsPolicy } from "../scope.js";
 import { isUrlInScope } from "../security/auth-context.js";
+import { detectWafChallenge, hasWafChallengeHeaders } from "../security/waf.js";
+export { detectWafChallenge, hasWafChallengeHeaders };
 
 const PROTECTED_ROUTE_RE = /\/(?:admin|internal|staff|dashboard|account|settings|profile|billing|orders|invoices|messages|projects|teams|api\/me|api\/private)\b/i;
 const AUTH_ENDPOINT_RE = /\/(?:login|signin|sign-in|signup|sign-up|register|auth\/(?:login|signup|token|session))\b/i;
@@ -49,13 +51,33 @@ export function loadTempAuthConfig(path: string): TempAccountsPolicy {
   return parsed.data;
 }
 
+export type AccessClassification =
+  | "application_auth_wall"
+  | "waf_challenge"
+  | "authorization_failure"
+  | "application_access_denial"
+  | "network_or_server_failure";
+
+export interface AccessClassificationEntry {
+  path: string;
+  source: "backend" | "web" | "inventory";
+  status: number | null;
+  classification: AccessClassification;
+  detail: string;
+}
+
 export interface AuthRequirementAssessment {
-  needsAuthentication: boolean;
+  auditStatus: "clear" | "auth_required" | "blocked" | "degraded";
+  authRequirement: "required" | "not_required" | "unknown";
+  needsAuthentication: boolean | "unknown";
   reasons: string[];
   protectedRoutes: string[];
+  blockedPaths: string[];
   authEndpointsFound: string[];
   unauthenticatedStatuses: { unauthorized: number; forbidden: number };
   wafChallengeDetected?: boolean;
+  classifications: AccessClassificationEntry[];
+  nextSteps: string[];
 }
 
 export interface AuthDetectionInput {
@@ -66,33 +88,97 @@ export interface AuthDetectionInput {
   browserApiRoutes?: readonly string[];
 }
 
-const WAF_CHALLENGE_HEADERS = new Set([
-  "x-vercel-challenge-token",
-  "x-vercel-mitigated",
-  "cf-mitigated",
-  "x-amzn-waf-action",
-]);
+export function classifyAccessResponse(params: {
+  path: string;
+  source: "backend" | "web";
+  status: number | null;
+  headerNames?: readonly string[];
+}): AccessClassificationEntry | null {
+  const hdrs = (params.headerNames ?? []).map((h) => h.toLowerCase());
+  const waf = detectWafChallenge(hdrs, params.status);
+  if (waf.detected) {
+    return {
+      path: params.path,
+      source: params.source,
+      status: params.status,
+      classification: "waf_challenge",
+      detail: `Hosting/WAF anti-bot challenge (${waf.provider ?? "unknown"}, header ${waf.matchedHeader ?? "?"}) on ${params.path} (HTTP ${params.status ?? "?"}) prevented reaching the application. Authentication requirements cannot be determined.`,
+    };
+  }
+  if (params.status === 429) {
+    return {
+      path: params.path,
+      source: params.source,
+      status: 429,
+      classification: "network_or_server_failure",
+      detail: `Rate limit (HTTP 429 Too Many Requests) on ${params.path} prevented completing this check. Authentication requirements cannot be determined from this response.`,
+    };
+  }
+  if (params.status === null || params.status >= 500 || params.status === 0) {
+    return {
+      path: params.path,
+      source: params.source,
+      status: params.status,
+      classification: "network_or_server_failure",
+      detail: `Network or server failure on ${params.path} (HTTP ${params.status ?? "unreachable"}). Authentication requirements cannot be determined from this response.`,
+    };
+  }
+  if (params.status === 401) {
+    return {
+      path: params.path,
+      source: params.source,
+      status: params.status,
+      classification: "application_auth_wall",
+      detail: `HTTP 401 Unauthorized on ${params.path} indicates an application authentication wall.`,
+    };
+  }
+  if (params.status === 403) {
+    return {
+      path: params.path,
+      source: params.source,
+      status: params.status,
+      classification: params.source === "backend" ? "authorization_failure" : "application_access_denial",
+      detail: params.source === "backend"
+        ? `HTTP 403 Forbidden on backend resource ${params.path} indicates an authorization/policy denial.`
+        : `HTTP 403 Forbidden on web route ${params.path} indicates an application-level access denial (no WAF challenge headers observed).`,
+    };
+  }
+  return null;
+}
 
 export function detectAuthRequirement(input: AuthDetectionInput): AuthRequirementAssessment {
   const origin = new URL(input.targetOrigin).origin;
   const reasons: string[] = [];
   const protectedRoutes = new Set<string>();
+  const blockedPaths = new Set<string>();
   const authEndpointsFound = new Set<string>();
+  const classifications: AccessClassificationEntry[] = [];
+  const nextSteps: string[] = [];
   let unauthorized = 0;
   let forbidden = 0;
   let wafChallengeDetected = false;
+  let serverFailureDetected = false;
   let webUnauthorized = 0;
   let webForbidden = 0;
 
   if (input.anon !== undefined) {
     for (const proj of input.anon.projects) {
       for (const r of proj.results) {
+        const path = `${proj.ref}.${r.name}`;
         if (r.httpStatus === 401 || r.outcome === "unauthorized") {
           unauthorized++;
-          protectedRoutes.add(`${proj.ref}.${r.name}`);
+          protectedRoutes.add(path);
+          const entry = classifyAccessResponse({ path, source: "backend", status: r.httpStatus ?? 401 });
+          if (entry) classifications.push(entry);
         } else if (r.httpStatus === 403 || r.outcome === "permission_denied") {
           forbidden++;
-          protectedRoutes.add(`${proj.ref}.${r.name}`);
+          protectedRoutes.add(path);
+          const entry = classifyAccessResponse({ path, source: "backend", status: r.httpStatus ?? 403 });
+          if (entry) classifications.push(entry);
+        } else if (r.outcome === "server_error" || (r.httpStatus !== null && r.httpStatus >= 500)) {
+          serverFailureDetected = true;
+          const entry = classifyAccessResponse({ path, source: "backend", status: r.httpStatus });
+          if (entry) classifications.push(entry);
         }
       }
     }
@@ -100,22 +186,63 @@ export function detectAuthRequirement(input: AuthDetectionInput): AuthRequiremen
     if (forbidden > 0) reasons.push(`${forbidden} backend resource(s) returned HTTP 403 Forbidden without login.`);
   }
 
-  for (const obs of input.webObservations ?? []) {
+  const invObs = input.inventory?.blockedByWaf
+    ? [{
+        path: input.inventory.page.url.startsWith("/") ? input.inventory.page.url : "/",
+        headStatus: input.inventory.page.status,
+        optionsStatus: null,
+        headerNames: input.inventory.page.headerNames ?? [],
+      }]
+    : [];
+  const allWebObs = [...(input.webObservations ?? []), ...invObs];
+
+  for (const obs of allWebObs) {
     const hdrs = (obs.headerNames ?? []).map((h) => h.toLowerCase());
-    const isChallenge = hdrs.some((h) => WAF_CHALLENGE_HEADERS.has(h));
-    if (isChallenge) {
+    if (hasWafChallengeHeaders(hdrs, obs.headStatus ?? obs.optionsStatus)) {
       wafChallengeDetected = true;
-      reasons.push(`HTTP response on ${obs.path} was blocked by a hosting/WAF anti-bot challenge (not an application login wall). Do not bypass anti-bot challenges.`);
+      blockedPaths.add(`${origin}${obs.path}`);
+      const entry = classifyAccessResponse({
+        path: `${origin}${obs.path}`,
+        source: "web",
+        status: obs.headStatus ?? obs.optionsStatus,
+        headerNames: hdrs,
+      });
+      if (entry) {
+        classifications.push(entry);
+        reasons.push(entry.detail);
+      }
       continue;
     }
-    if (obs.headStatus === 401 || obs.optionsStatus === 401) {
+    const status = obs.headStatus === 401 || obs.optionsStatus === 401
+      ? 401
+      : obs.headStatus === 403 || obs.optionsStatus === 403
+        ? 403
+        : obs.headStatus === 429 || obs.optionsStatus === 429
+          ? 429
+          : obs.headStatus === null && obs.optionsStatus === null
+            ? null
+            : (obs.headStatus !== null && obs.headStatus >= 500) || (obs.optionsStatus !== null && obs.optionsStatus >= 500)
+              ? Math.max(obs.headStatus ?? 0, obs.optionsStatus ?? 0)
+              : null;
+    if (status === 401) {
       unauthorized++;
       webUnauthorized++;
       protectedRoutes.add(`${origin}${obs.path}`);
-    } else if (obs.headStatus === 403 || obs.optionsStatus === 403) {
+      const entry = classifyAccessResponse({ path: `${origin}${obs.path}`, source: "web", status: 401, headerNames: hdrs });
+      if (entry) classifications.push(entry);
+    } else if (status === 403) {
       forbidden++;
       webForbidden++;
       protectedRoutes.add(`${origin}${obs.path}`);
+      const entry = classifyAccessResponse({ path: `${origin}${obs.path}`, source: "web", status: 403, headerNames: hdrs });
+      if (entry) classifications.push(entry);
+    } else if (status === 429 || (status !== null && status >= 500) || (obs.headStatus === null && obs.optionsStatus === null)) {
+      serverFailureDetected = true;
+      const entry = classifyAccessResponse({ path: `${origin}${obs.path}`, source: "web", status, headerNames: hdrs });
+      if (entry) {
+        classifications.push(entry);
+        reasons.push(entry.detail);
+      }
     }
   }
   if (webUnauthorized > 0) reasons.push(`${webUnauthorized} web route(s) returned HTTP 401 Unauthorized without login.`);
@@ -140,13 +267,77 @@ export function detectAuthRequirement(input: AuthDetectionInput): AuthRequiremen
     reasons.push(`Discovered ${protectedRoutes.size} protected/private route hint(s) in unauthenticated inventory.`);
   }
 
+  const hasConfirmedAuthNeed = unauthorized > 0 || forbidden > 0 || protectedRoutes.size > 0 || authEndpointsFound.size > 0;
+
+  // WAF challenge prevents observing the real app: never claim auth is unnecessary.
+  if (wafChallengeDetected && !hasConfirmedAuthNeed) {
+    nextSteps.push("Request an authorized audit allowlist or bypass rule from the target owner (do not bypass WAF/anti-bot protections).");
+    nextSteps.push("Alternatively, request a staging or preview URL without anti-bot restrictions.");
+    nextSteps.push("Resume the audit using the preserved evidence once application access is available.");
+    return {
+      auditStatus: "blocked",
+      authRequirement: "unknown",
+      needsAuthentication: "unknown",
+      reasons,
+      protectedRoutes: [...protectedRoutes].slice(0, 50),
+      blockedPaths: [...blockedPaths].slice(0, 50),
+      authEndpointsFound: [...authEndpointsFound].slice(0, 20),
+      unauthenticatedStatuses: { unauthorized, forbidden },
+      wafChallengeDetected: true,
+      classifications,
+      nextSteps,
+    };
+  }
+
+  if (wafChallengeDetected) {
+    nextSteps.push("Some endpoints are blocked by a WAF/anti-bot challenge; request an authorized allowlist or unrestricted staging URL to complete coverage.");
+  }
+
+  if (hasConfirmedAuthNeed) {
+    nextSteps.push("Provide existing test credentials securely (--isolation or USER_A_TOKEN/USER_B_TOKEN env vars) for comparative authorization testing.");
+    nextSteps.push("Or explicitly authorize temporary test account creation (temp_account_test) in scope.json if registration is supported.");
+    return {
+      auditStatus: wafChallengeDetected ? "blocked" : "auth_required",
+      authRequirement: "required",
+      needsAuthentication: true,
+      reasons,
+      protectedRoutes: [...protectedRoutes].slice(0, 50),
+      blockedPaths: [...blockedPaths].slice(0, 50),
+      authEndpointsFound: [...authEndpointsFound].slice(0, 20),
+      unauthenticatedStatuses: { unauthorized, forbidden },
+      ...(wafChallengeDetected ? { wafChallengeDetected: true } : {}),
+      classifications,
+      nextSteps,
+    };
+  }
+
+  if (serverFailureDetected) {
+    nextSteps.push("Target returned network or server errors; re-run or verify target availability before concluding authentication is unnecessary.");
+    return {
+      auditStatus: "degraded",
+      authRequirement: "unknown",
+      needsAuthentication: "unknown",
+      reasons,
+      protectedRoutes: [],
+      blockedPaths: [],
+      authEndpointsFound: [],
+      unauthenticatedStatuses: { unauthorized, forbidden },
+      classifications,
+      nextSteps,
+    };
+  }
+
   return {
-    needsAuthentication: unauthorized > 0 || forbidden > 0 || protectedRoutes.size > 0 || authEndpointsFound.size > 0,
+    auditStatus: "clear",
+    authRequirement: "not_required",
+    needsAuthentication: false,
     reasons,
-    protectedRoutes: [...protectedRoutes].slice(0, 50),
-    authEndpointsFound: [...authEndpointsFound].slice(0, 20),
+    protectedRoutes: [],
+    blockedPaths: [],
+    authEndpointsFound: [],
     unauthenticatedStatuses: { unauthorized, forbidden },
-    ...(wafChallengeDetected ? { wafChallengeDetected: true } : {}),
+    classifications,
+    nextSteps: [],
   };
 }
 
@@ -209,7 +400,7 @@ export interface CleanupReport {
 export interface ConditionalAuthResult {
   startedUnauthenticated: true;
   assessment: AuthRequirementAssessment;
-  strategy: "not_needed" | "client_credentials" | "temp_accounts" | "auth_required_not_authorized";
+  strategy: "not_needed" | "client_credentials" | "temp_accounts" | "auth_required_not_authorized" | "blocked_by_waf" | "unknown_server_error";
   authenticatedTestingRan: boolean;
   tempAccountsUsed: number;
   cleanup?: CleanupReport;
@@ -650,9 +841,10 @@ export function buildTempAccountIsolationConfig(
 
 export function summarizeConditionalAuth(ca: ConditionalAuthResult): string {
   const lines = [
-    `conditional auth  strategy=${ca.strategy}, needsAuth=${ca.assessment.needsAuthentication}, ranAuthenticated=${ca.authenticatedTestingRan}`,
+    `conditional auth  status=${ca.assessment.auditStatus}, authRequirement=${ca.assessment.authRequirement}, strategy=${ca.strategy}, needsAuth=${String(ca.assessment.needsAuthentication)}, ranAuthenticated=${ca.authenticatedTestingRan}`,
   ];
   if (ca.assessment.reasons.length > 0) lines.push(`  reasons         ${ca.assessment.reasons.join(" ")}`);
+  if (ca.assessment.nextSteps.length > 0) lines.push(`  next steps      ${ca.assessment.nextSteps.join(" | ")}`);
   if (ca.cleanup !== undefined) {
     lines.push(
       `  cleanup         created=${ca.cleanup.accountsCreated} deleted=${ca.cleanup.accountsDeleted} unremoved=${ca.cleanup.accountsUnremoved.length} testDataDeleted=${ca.cleanup.testDataDeleted} testDataUnremoved=${ca.cleanup.testDataUnremoved.length} fullyClean=${ca.cleanup.fullyClean}`,

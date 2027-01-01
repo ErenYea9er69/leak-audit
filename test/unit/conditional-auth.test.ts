@@ -370,7 +370,7 @@ test("temp account lifecycle reports incomplete cleanup honestly and blocks log/
   assert.equal(assessed.needsAuthentication, true);
   assert.equal(assessed.unauthenticatedStatuses.unauthorized, 1);
 
-  // Regression: hosting/WAF anti-bot challenge 403 must not be mistaken for a login wall.
+  // Regression: hosting/WAF anti-bot challenge 403 must be classified as blocked with UNKNOWN auth state (never "not needed").
   const wafOnly = detectAuthRequirement({
     targetOrigin: "https://any-book.vercel.app",
     webObservations: [
@@ -382,7 +382,11 @@ test("temp account lifecycle reports incomplete cleanup honestly and blocks log/
       },
     ],
   });
-  assert.equal(wafOnly.needsAuthentication, false);
+  assert.equal(wafOnly.auditStatus, "blocked");
+  assert.equal(wafOnly.authRequirement, "unknown");
+  assert.equal(wafOnly.needsAuthentication, "unknown");
   assert.equal(wafOnly.wafChallengeDetected, true);
   assert.match(wafOnly.reasons.join(" "), /anti-bot challenge/i);
+  assert.ok(wafOnly.nextSteps.some((s) => /allowlist/i.test(s)));
+  assert.ok(wafOnly.nextSteps.some((s) => /staging/i.test(s)));
 });

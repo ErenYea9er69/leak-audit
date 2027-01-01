@@ -4,10 +4,11 @@
 
 export type EvidenceGrade = "PROVEN" | "TRACED" | "LEAD" | "UNVERIFIED";
 export type ReportSeverity = "critical" | "high" | "medium" | "low" | "info";
+export type AuditStatus = "completed" | "partial" | "blocked" | "failed";
 
 export interface ReportFinding {
   id: string;
-  phase: "recon" | "anon" | "isolation" | "mass_assignment" | "internals" | "storage" | "secrets" | "auth" | "web" | "deps" | "dns" | "ai" | "egress";
+  phase: "recon" | "anon" | "isolation" | "mass_assignment" | "internals" | "storage" | "secrets" | "auth" | "web" | "deps" | "dns" | "ai" | "egress" | "firebase";
   title: string;
   object: string;
   grade: EvidenceGrade;
@@ -36,10 +37,21 @@ export interface ScopeAppendix {
   ledgerHead?: { seq: number; sha256: string };
 }
 
+export interface CheckBreakdown {
+  completedChecks: string[];
+  failedChecks: string[];
+  blockedChecks: string[];
+  notPerformedChecks: string[];
+  confirmedVulnerabilities: number;
+  unverifiedPotentialFindings: number;
+}
+
 export interface AuditReport {
   schema: 1;
   tool: string;
   generatedAt: string;
+  auditStatus: AuditStatus;
+  authRequirement: "required" | "not_required" | "unknown";
   phasesRun?: ReportFinding["phase"][];
   executiveSummary: {
     headline: string;
@@ -50,6 +62,7 @@ export interface AuditReport {
     businessImpact: string;
     topFindings: { id: string; severity: ReportSeverity; grade: EvidenceGrade; title: string; object: string }[];
   };
+  checkBreakdown: CheckBreakdown;
   counts: {
     total: number;
     bySeverity: Record<ReportSeverity, number>;
@@ -57,5 +70,6 @@ export interface AuditReport {
   };
   findings: ReportFinding[];
   notTested: string[];
+  nextSteps: string[];
   appendix: ScopeAppendix;
 }

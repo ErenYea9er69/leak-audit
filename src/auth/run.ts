@@ -79,12 +79,20 @@ export async function runAuth(opts: AuthOptions): Promise<AuthReport> {
         const out = await f.get(url, `auth.inspect.${++seq}`);
         if (!out.ok) continue;
         const setCookie = out.got.headers["set-cookie"];
+        let hasSessionCookie = false;
         if (setCookie !== undefined) {
           const parsed = analyzeSetCookieHeaders(url, [setCookie]);
           cookies.push(...parsed.cookies);
           findings.push(...parsed.findings);
+          hasSessionCookie = parsed.cookies.some((c) => /(?:session|sid|auth|token|jwt|sb-|__session|next-auth|access|refresh|user_id|csrf|logged_in|remember_me)/i.test(c.name));
         }
-        findings.push(...analyzeCacheHeaders(url, out.got.headers));
+        const parsedUrl = new URL(url);
+        const looksPrivatePath = /\/(?:api\/me|api\/private|account|profile|dashboard|admin|settings|billing|orders|invoices|messages|auth)\b/i.test(parsedUrl.pathname);
+        if (hasSessionCookie || looksPrivatePath) {
+          findings.push(...analyzeCacheHeaders(url, out.got.headers));
+        } else {
+          notTested.push(`Cache-Control private/no-store check skipped on public unauthenticated URL ${url} (no session cookie or private path).`);
+        }
       }
 
       const attempts = Math.min(10, Math.max(2, opts.rateLimitAttempts ?? 5));

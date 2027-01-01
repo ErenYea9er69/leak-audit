@@ -27,6 +27,7 @@ export interface VerifiedScopeSummary {
     hosts: string[];
     apiBases: string[];
     supabaseProjects: string[];
+    firebaseProjects: string[];
   };
   allowedActions: string[];
   canaryTables: string[];
@@ -73,9 +74,28 @@ function normalizeUrlForScopeCheck(rawUrl: string): URL {
 
 export function isUrlInScope(scope: Scope, rawUrl: string): boolean {
   const u = normalizeUrlForScopeCheck(rawUrl);
+  const host = u.hostname.toLowerCase();
   const projectHosts = scope.targets.supabase_projects.map((r) => `${r}.supabase.co`);
   const patterns = [...scope.targets.hosts, ...projectHosts];
-  if (patterns.some((p) => hostMatches(u.hostname.toLowerCase(), p))) return true;
+  if (patterns.some((p) => hostMatches(host, p))) return true;
+  const firebaseProjects = new Set<string>(scope.targets.firebase_projects ?? []);
+  if (firebaseProjects.size > 0) {
+    if (host === "firestore.googleapis.com") {
+      const m = /^\/v1\/projects\/([a-z0-9-]+)\/databases\/\(default\)\/documents(?:\/|$)/i.exec(u.pathname);
+      if (m !== null && firebaseProjects.has(m[1]!.toLowerCase())) return true;
+    }
+    if (host === "firebasestorage.googleapis.com") {
+      const m = /^\/v0\/b\/([^/]+)\/o(?:\/|$)/i.exec(u.pathname);
+      if (m !== null) {
+        const bucket = decodeURIComponent(m[1]!).toLowerCase();
+        for (const proj of firebaseProjects) {
+          if (bucket === proj || bucket === `${proj}.appspot.com` || bucket === `${proj}.firebasestorage.app`) {
+            return true;
+          }
+        }
+      }
+    }
+  }
   return scope.targets.api_bases.some((b) => {
     const base = new URL(b);
     if (u.origin !== base.origin) return false;
@@ -189,6 +209,7 @@ export function verifyScopeAuthorization(
       hosts: [...scope.targets.hosts],
       apiBases: [...scope.targets.api_bases],
       supabaseProjects: [...scope.targets.supabase_projects],
+      firebaseProjects: [...(scope.targets.firebase_projects ?? [])],
     },
     allowedActions: [...scope.allowed_actions],
     canaryTables: [...scope.canary_tables],

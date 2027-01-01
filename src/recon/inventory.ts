@@ -96,9 +96,11 @@ export interface Inventory {
   finishedAt: string;
   /** false when the run stopped early; `aborted` says why. What is listed is what was found before the stop. */
   complete: boolean;
+  blockedByWaf?: boolean;
+  blockedReason?: string;
   aborted?: { code: string; message: string };
   requests: { attempted: number; cap: number; skipped: Record<string, number> };
-  page: { url: string; status: number | null; contentType: string; redirects: number };
+  page: { url: string; status: number | null; contentType: string; redirects: number; headerNames?: string[] };
   stack: Detection[];
   backends: { supabase: SupabaseProjectReport[]; firebase: FirebaseProjectReport[]; apis: ApiBaseReport[] };
   thirdPartyKeys: ThirdPartyReport[];

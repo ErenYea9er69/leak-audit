@@ -1,5 +1,6 @@
 import { renameSync, writeFileSync } from "node:fs";
 import { UsageError } from "../errors.js";
+import { detectWafChallenge } from "../security/waf.js";
 import { resolve } from "node:path";
 import type { Guard } from "../guard.js";
 import type { Recorder } from "../recorder.js";
@@ -18,6 +19,8 @@ interface WebReport {
   startedAt: string;
   finishedAt: string;
   testOrigin: string;
+  status: "completed" | "blocked";
+  blockedReason?: string;
   requests: { attempted: number; cap: number };
   observations: WebObservation[];
   findings: WebFinding[];
@@ -106,8 +109,13 @@ export async function webCommand(scope: Scope, scopePath: string, guard: Guard, 
     "TLS certificate chain, DNS records, cloud IAM, container runtime, and deployment-provider controls were not independently enumerated by this phase.",
   ];
   let seq = 0;
+  let blockedReason: string | undefined;
   try {
     for (const path of paths) {
+      if (blockedReason !== undefined) {
+        notTested.push(`Blocked path skipped after WAF/anti-bot challenge: ${path}`);
+        continue;
+      }
       if (fetcher.remaining() < 2) {
         notTested.push(`Remaining path not tested because the web phase request cap was reached: ${path}`);
         continue;
@@ -115,6 +123,21 @@ export async function webCommand(scope: Scope, scopePath: string, guard: Guard, 
       const url = new URL(path, base.origin).href;
       const pathLabel = path;
       const head = await fetcher.request(url, `web.head.${++seq}`, { method: "HEAD", headers: { Origin: TEST_ORIGIN } });
+      const headHeaders: Record<string, string> = head.ok ? head.got.headers : {};
+      const headWaf = detectWafChallenge(headHeaders, head.ok ? head.got.status : null);
+      if (headWaf.detected) {
+        blockedReason = `WAF/anti-bot challenge (${headWaf.provider ?? "unknown"}, ${headWaf.matchedHeader ?? "?"}) detected on ${path} (HTTP ${head.ok ? head.got.status : "?"}); stopped further requests to avoid hitting blocked endpoints.`;
+        notTested.push(blockedReason);
+        observations.push({
+          path: pathLabel,
+          headStatus: head.ok ? head.got.status : null,
+          optionsStatus: null,
+          ...(head.ok && headHeaders["content-type"] !== undefined ? { contentType: headHeaders["content-type"] } : {}),
+          headerNames: Object.keys(headHeaders).sort(),
+          cors: { allowOrigin: "none", allowCredentials: false, varyIncludesOrigin: false },
+        });
+        continue;
+      }
       const options = await fetcher.request(url, `web.options.${++seq}`, {
         method: "OPTIONS",
         headers: {
@@ -123,10 +146,14 @@ export async function webCommand(scope: Scope, scopePath: string, guard: Guard, 
           "Access-Control-Request-Headers": "authorization,content-type",
         },
       });
-      const headHeaders: Record<string, string> = head.ok ? head.got.headers : {};
       const optionsHeaders: Record<string, string> = options.ok ? options.got.headers : {};
+      const optionsWaf = detectWafChallenge(optionsHeaders, options.ok ? options.got.status : null);
+      if (optionsWaf.detected) {
+        blockedReason = `WAF/anti-bot challenge (${optionsWaf.provider ?? "unknown"}, ${optionsWaf.matchedHeader ?? "?"}) detected on ${path} OPTIONS (HTTP ${options.ok ? options.got.status : "?"}); stopped further requests to avoid hitting blocked endpoints.`;
+        notTested.push(blockedReason);
+      }
       const headUseful = head.ok && head.got.status >= 200 && head.got.status < 400;
-      const optionsUseful = options.ok && options.got.status >= 200 && options.got.status < 300;
+      const optionsUseful = options.ok && options.got.status >= 200 && options.got.status < 300 && !optionsWaf.detected;
       if (!headUseful) notTested.push(`Response-header checks for ${path} were inconclusive because HEAD did not return a usable 2xx/3xx response.`);
       if (!optionsUseful) notTested.push(`CORS preflight for ${path} was not confirmed because OPTIONS did not return a 2xx response.`);
       const combinedFindings = [
@@ -158,6 +185,8 @@ export async function webCommand(scope: Scope, scopePath: string, guard: Guard, 
     startedAt,
     finishedAt: new Date().toISOString(),
     testOrigin: TEST_ORIGIN,
+    status: blockedReason !== undefined ? "blocked" : "completed",
+    ...(blockedReason !== undefined ? { blockedReason } : {}),
     requests: { attempted: fetcher.spent, cap: fetcher.cap },
     observations,
     findings,

@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import type { Guard } from "../guard.js";
 import type { Redactor } from "../redact.js";
 import type { Recorder } from "../recorder.js";
+import { detectWafChallenge } from "../security/waf.js";
 import { VERSION } from "../version.js";
 import { EXPOSURE_PROBES, answerOf, baselinePaths, expectsHtmlPage, headSaysBinary, isFallback, isHtml, verifyContent, type Answer, type ExposureProbe, type ExposureResult } from "./exposure.js";
 import { EMPTY_EXTRACTED, extractConfig, type Extracted, type FirebaseHit, type KeyHit } from "./extract.js";
@@ -168,6 +169,8 @@ export async function runRecon(opts: ReconOptions): Promise<ReconResult> {
 
   const requestsSkipped = (): Record<string, number> => Object.fromEntries(tally(f.skipped, (s) => s.why));
   let aborted: { code: string; message: string } | undefined;
+  let blockedByWaf = false;
+  let blockedReason: string | undefined;
 
   // --- stages --------------------------------------------------------------------------------------------------
   let page: Inventory["page"] = { url: loc(opts.target), status: null, contentType: "", redirects: 0 };
@@ -195,8 +198,21 @@ export async function runRecon(opts: ReconOptions): Promise<ReconResult> {
     }
     const got = root.got;
     const ct = (got.headers["content-type"] ?? "").split(";")[0]!.trim().toLowerCase();
-    page = { url: loc(got.url), status: got.status, contentType: ct, redirects: got.hops.length };
+    page = {
+      url: loc(got.url),
+      status: got.status,
+      contentType: ct,
+      redirects: got.hops.length,
+      headerNames: Object.keys(got.headers).map((k) => k.toLowerCase()).sort(),
+    };
     pageHeaders = got.headers;
+    const waf = detectWafChallenge(got.headers, got.status);
+    if (waf.detected) {
+      blockedByWaf = true;
+      blockedReason = `WAF/anti-bot challenge (${waf.provider ?? "unknown"}, ${waf.matchedHeader ?? "?"}) detected on ${loc(got.url)} (HTTP ${got.status}); stopped further recon requests.`;
+      notTested.push(blockedReason);
+      throw new ReconAbort("TRANSPORT", blockedReason);
+    }
     const finalUrl = got.url;
     const finalOrigin = new URL(finalUrl).origin;
     if (finalOrigin !== origin) notTested.push(`the page redirected to ${new URL(finalUrl).host}; recon continued there because it is in scope`);
@@ -438,8 +454,10 @@ export async function runRecon(opts: ReconOptions): Promise<ReconResult> {
     if (!(e instanceof ReconAbort)) throw e;
     // Origin problems (the target itself is out of scope, blocked, or invalid) are the caller's error, not a partial result.
     if (e.code === "OUT_OF_SCOPE" || e.code === "PLATFORM_BLOCKED" || e.code === "INVALID_REQUEST" || e.code === "ACTION_NOT_ALLOWED") throw e;
-    aborted = { code: e.code, message: e.message };
-    notTested.push(`the run stopped early (${e.code}): ${e.message}`);
+    if (!blockedByWaf) {
+      aborted = { code: e.code, message: e.message };
+      notTested.push(`the run stopped early (${e.code}): ${e.message}`);
+    }
   }
 
   // --- assemble ------------------------------------------------------------------------------------------------
@@ -547,7 +565,8 @@ export async function runRecon(opts: ReconOptions): Promise<ReconResult> {
     .map(([o, e]) => ({ origin: o, samplePaths: [...e.paths], mentions: e.mentions, scope: f.scopeOf(`${o}/`) }));
   for (const [o, e] of byOrigin) {
     if (e.apiLike) continue;
-    const h = new URL(o).host;
+    const h = new URL(o).hostname.toLowerCase();
+    if (!h.includes(".") || h.length < 4) continue;
     if (externalHosts.size < 30) {
       const have = externalHosts.get(h);
       if (have !== undefined) have.mentions += e.mentions;
@@ -596,7 +615,9 @@ export async function runRecon(opts: ReconOptions): Promise<ReconResult> {
     target: { url: `${origin}${target.pathname}`, host: target.host },
     startedAt: new Date(startedAt).toISOString(),
     finishedAt: new Date(now()).toISOString(),
-    complete: aborted === undefined,
+    complete: aborted === undefined && !blockedByWaf,
+    ...(blockedByWaf ? { blockedByWaf: true } : {}),
+    ...(blockedReason !== undefined ? { blockedReason } : {}),
     ...(aborted !== undefined ? { aborted } : {}),
     requests: { attempted: f.spent, cap: f.cap, skipped: requestsSkipped() },
     page,

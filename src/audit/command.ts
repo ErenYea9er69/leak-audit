@@ -41,7 +41,8 @@ import { ReconAbort } from "../recon/fetcher.js";
 import { summarize, writeInventoryFile, type Inventory } from "../recon/inventory.js";
 import { runRecon } from "../recon/recon.js";
 import { reportCommand } from "../report/command.js";
-import type { AuditReport } from "../report/types.js";
+import { assessFirebaseScope, runFirebaseAudit, summarizeFirebaseAudit, type FirebaseScopeAssessment } from "../firebase/audit.js";
+import type { AuditReport, AuditStatus } from "../report/types.js";
 import type { Scope } from "../scope.js";
 import { secretsCommand } from "../secrets/command.js";
 import { isUrlInScope } from "../security/auth-context.js";
@@ -79,15 +80,23 @@ export interface AuditCommandOptions {
 
 export interface BigModeRunResult {
   exitCode: number;
+  auditStatus: AuditStatus;
   targetUrl: string;
   ran: string[];
+  failed: string[];
+  blocked: string[];
   skipped: string[];
   artifacts: Record<string, string>;
   reportPath: string;
   stackDetection: StackDetectionReport;
   conditionalAuth: ConditionalAuthResult;
+  firebaseAssessment: FirebaseScopeAssessment;
+  nextSteps: string[];
   reportSummary?: {
     headline: string;
+    auditStatus: AuditStatus;
+    authRequirement: AuditReport["authRequirement"];
+    checkBreakdown: AuditReport["checkBreakdown"];
     counts: AuditReport["counts"];
     phasesRun: AuditReport["phasesRun"];
     notTestedCount: number;
@@ -211,8 +220,11 @@ export async function runBigModeAudit(opts: AuditCommandOptions): Promise<BigMod
   const reportArgs: string[] = ["--format", format, "--out", reportPath];
 
   const ran: string[] = [];
+  const failed: string[] = [];
+  const blocked: string[] = [];
   const skipped: string[] = [];
   const artifacts: Record<string, string> = {};
+  let originBlockedByWaf = false;
 
   const runPhase = async (label: string, fn: () => Promise<void>): Promise<void> => {
     say(`\n=== ${label} ===`);
@@ -222,11 +234,13 @@ export async function runBigModeAudit(opts: AuditCommandOptions): Promise<BigMod
     } catch (e) {
       if (e instanceof ReconAbort) {
         say(`  stopped (${e.code}): ${e.message}`);
+        failed.push(`${label} (aborted: ${e.code})`);
         skipped.push(`${label} (aborted: ${e.code})`);
         return;
       }
       if (e instanceof StrangerTestError) {
-        say(`  skipped (${e.code}): ${e.message}`);
+        say(`  failed (${e.code}): ${e.message}`);
+        failed.push(`${label} (${e.code}: ${e.message})`);
         skipped.push(`${label} (${e.code}: ${e.message})`);
         return;
       }
@@ -249,6 +263,11 @@ export async function runBigModeAudit(opts: AuditCommandOptions): Promise<BigMod
       artifacts["inventory"] = inventoryPath;
       say(summarize(result.inventory));
       if (existsSync(inventoryPath)) reportArgs.push("--inventory", inventoryPath);
+      if (result.inventory.blockedByWaf) {
+        originBlockedByWaf = true;
+        blocked.push(`recon (${result.inventory.blockedReason ?? "WAF/anti-bot challenge"})`);
+        say(`  blocked: ${result.inventory.blockedReason ?? "WAF/anti-bot challenge"} — stopping further probes against blocked origin.`);
+      }
     });
   } else {
     skipped.push("recon (direct Supabase project host; frontend crawl not applicable)");
@@ -291,27 +310,43 @@ export async function runBigModeAudit(opts: AuditCommandOptions): Promise<BigMod
   say(`\n=== planner ===`);
   say(`plan              ${plan.totalActions} prioritized read-only action(s) -> ${planPath}`);
 
-  // 4. Web posture
+  // 4. Web posture (skip if recon already detected a WAF/anti-bot challenge)
   const webPath = `${base}.web.json`;
-  await runPhase("web", async () => {
-    const ledger = createLedger(scope, { dir: evidenceDir });
-    const recorder = createRecorder(guard, ledger);
-    await webCommand(scope, scopePath, guard, recorder, [targetUrl, "--out", webPath], say);
-    if (existsSync(webPath)) {
-      artifacts["web"] = webPath;
-      reportArgs.push("--web", webPath);
-    }
-  });
+  if (originBlockedByWaf) {
+    blocked.push("web (skipped after WAF/anti-bot challenge detected in recon)");
+    skipped.push("web (blocked by WAF/anti-bot challenge)");
+  } else {
+    await runPhase("web", async () => {
+      const ledger = createLedger(scope, { dir: evidenceDir });
+      const recorder = createRecorder(guard, ledger);
+      await webCommand(scope, scopePath, guard, recorder, [targetUrl, "--out", webPath], say);
+      if (existsSync(webPath)) {
+        artifacts["web"] = webPath;
+        reportArgs.push("--web", webPath);
+        const parsedWeb = JSON.parse(readFileSync(webPath, "utf8")) as { status?: string; blockedReason?: string };
+        if (parsedWeb.status === "blocked") {
+          originBlockedByWaf = true;
+          blocked.push(`web (${parsedWeb.blockedReason ?? "WAF/anti-bot challenge"})`);
+          say(`  blocked: ${parsedWeb.blockedReason ?? "WAF/anti-bot challenge"} — stopping further requests to blocked origin.`);
+        }
+      }
+    });
+  }
 
-  // 5. Auth & session inspection
+  // 5. Auth & session inspection (skip origin probe when WAF challenge already blocked target)
   const authPath = `${base}.auth.json`;
-  await runPhase("auth", async () => {
-    await authCommand(scopePath, ["--inspect-url", targetUrl, "--out", authPath], [], say, { scope, guard });
-    if (existsSync(authPath)) {
-      artifacts["auth"] = authPath;
-      reportArgs.push("--auth", authPath);
-    }
-  });
+  if (originBlockedByWaf) {
+    blocked.push("auth (skipped after WAF/anti-bot challenge on target origin)");
+    skipped.push("auth (blocked by WAF/anti-bot challenge)");
+  } else {
+    await runPhase("auth", async () => {
+      await authCommand(scopePath, ["--inspect-url", targetUrl, "--out", authPath], [], say, { scope, guard });
+      if (existsSync(authPath)) {
+        artifacts["auth"] = authPath;
+        reportArgs.push("--auth", authPath);
+      }
+    });
+  }
 
   // 6. DNS / TLS / mail-auth
   let dnsSnapshot: DnsSnapshot | undefined;
@@ -340,6 +375,15 @@ export async function runBigModeAudit(opts: AuditCommandOptions): Promise<BigMod
   const sourceInputs = aiSources.filter((p) => existsSync(p)).map((p) => ({ name: p, content: readFileSync(p, "utf8") }));
   const stackDetection = detectStackAndEnvironment({
     targetUrl,
+    ...(inventory?.page.headerNames !== undefined
+      ? {
+          headers: Object.fromEntries(
+            inventory.page.headerNames
+              .filter((n) => n !== "x-vercel-cache" && n !== "x-vercel-env" && n !== "strict-transport-security")
+              .map((n) => [n, "present"]),
+          ),
+        }
+      : {}),
     ...(inventory !== undefined ? { inventory } : {}),
     ...(dnsSnapshot !== undefined ? { dnsSnapshot } : {}),
     ...(packageJsonInputs.length > 0 ? { packageJsons: packageJsonInputs } : {}),
@@ -371,9 +415,12 @@ export async function runBigModeAudit(opts: AuditCommandOptions): Promise<BigMod
   writeJsonAtomic(planPath, adaptivePlan);
 
   // 7. AI & MCP discovery / static analysis
-  const mcpUrls = plan.actions.filter((a) => a.kind === "probe_mcp_endpoint").map((a) => a.target);
-  const aiUrls = plan.actions.filter((a) => a.kind === "probe_ai_route_auth").map((a) => a.target);
-  if (mcpUrls.length > 0 || aiUrls.length > 0 || mcpSnapshots.length > 0 || aiSources.length > 0) {
+  const mcpUrls = originBlockedByWaf ? [] : adaptivePlan.actions.filter((a) => a.kind === "probe_mcp_endpoint").map((a) => a.target);
+  const aiUrls = originBlockedByWaf ? [] : adaptivePlan.actions.filter((a) => a.kind === "probe_ai_route_auth").map((a) => a.target);
+  if (originBlockedByWaf && mcpSnapshots.length === 0 && aiSources.length === 0) {
+    blocked.push("ai (live probing skipped after WAF/anti-bot challenge)");
+    skipped.push("ai (blocked by WAF/anti-bot challenge)");
+  } else if (mcpUrls.length > 0 || aiUrls.length > 0 || mcpSnapshots.length > 0 || aiSources.length > 0) {
     const aiPath = `${base}.ai.json`;
     await runPhase("ai", async () => {
       if (mcpSnapshots.length > 0 || aiSources.length > 0) {
@@ -461,6 +508,40 @@ export async function runBigModeAudit(opts: AuditCommandOptions): Promise<BigMod
     });
   } else {
     skipped.push("anon (no in-scope Supabase project discovered or declared)");
+  }
+
+  // 9b. Firebase dependency assessment & authorized read-only audit
+  const firebaseAssessment = assessFirebaseScope(inventory, scope);
+  const firebaseAssessPath = `${base}.firebase-assessment.json`;
+  writeJsonAtomic(firebaseAssessPath, firebaseAssessment);
+  artifacts["firebaseAssessment"] = firebaseAssessPath;
+  if (firebaseAssessment.detected) {
+    say(`\n=== firebase ===`);
+    say(`firebase          ${firebaseAssessment.summary}`);
+    for (const proj of firebaseAssessment.projects) {
+      if (!proj.authorizedInScope) {
+        skipped.push(`firebase:${proj.projectId} (requires explicit scope authorization via scope_authorize_firebase)`);
+        continue;
+      }
+      const fbPath = `${base}.firebase.${proj.projectId}.json`;
+      await runPhase(`firebase (${proj.projectId})`, async () => {
+        const ledger = createLedger(scope, { dir: evidenceDir });
+        const recorder = createRecorder(guard, ledger);
+        const redactor = createRedactor();
+        const fbReport = await runFirebaseAudit({
+          scope,
+          guard,
+          recorder,
+          redactor,
+          projectId: proj.projectId,
+          ...(proj.storageBucket !== undefined ? { storageBucket: proj.storageBucket } : {}),
+        });
+        writeJsonAtomic(fbPath, fbReport);
+        say(summarizeFirebaseAudit(fbReport));
+        artifacts["firebase"] = fbPath;
+        reportArgs.push("--firebase", fbPath);
+      });
+    }
   }
 
   // 10. Storage, internals, secrets, deps (all unauthenticated / offline before conditional auth)
@@ -562,7 +643,14 @@ export async function runBigModeAudit(opts: AuditCommandOptions): Promise<BigMod
   };
 
   say(`\n=== conditional-auth ===`);
-  if (isolationPath !== undefined) {
+  if (originBlockedByWaf && isolationPath === undefined) {
+    conditionalAuth.strategy = "blocked_by_waf";
+    conditionalAuth.notes.push(
+      "Target origin returned a WAF/anti-bot challenge; authentication requirement is UNKNOWN. Do not bypass the WAF or treat authentication as unnecessary.",
+    );
+    blocked.push("conditional-auth (target origin blocked by WAF/anti-bot challenge)");
+    skipped.push("isolate (blocked by WAF/anti-bot challenge; cannot determine auth requirement)");
+  } else if (isolationPath !== undefined) {
     conditionalAuth.strategy = "client_credentials";
     const isoPath = `${base}.isolation.json`;
     await runPhase("isolate", async () => {
@@ -655,7 +743,13 @@ export async function runBigModeAudit(opts: AuditCommandOptions): Promise<BigMod
         `CLEANUP INCOMPLETE: ${lifecycle.cleanup.accountsUnremoved.length} account(s), ${lifecycle.cleanup.sessionsUnrevoked.length} session(s), ${lifecycle.cleanup.testDataUnremoved.length} test record(s) could not be verified removed.`,
       );
     }
-  } else if (assessment.needsAuthentication) {
+  } else if (assessment.authRequirement === "unknown" && assessment.auditStatus === "degraded") {
+    conditionalAuth.strategy = "unknown_server_error";
+    conditionalAuth.notes.push(
+      "Target returned network or server errors; authentication requirement is UNKNOWN.",
+    );
+    skipped.push("isolate (target returned network/server error; auth requirement unknown)");
+  } else if (assessment.needsAuthentication === true) {
     conditionalAuth.strategy = "auth_required_not_authorized";
     conditionalAuth.notes.push(
       "Authentication is required for deeper testing, but neither client credentials (--isolation or USER_A_TOKEN/USER_B_TOKEN) nor temp_account_test authorization were provided.",
@@ -692,15 +786,37 @@ export async function runBigModeAudit(opts: AuditCommandOptions): Promise<BigMod
     skipped.push("mass-assignment (opt-in via --mass-assignment with canary_write scope)");
   }
 
-  // 13. Unified report (with chained key + DB Critical correlation)
+  // 13. Unified report (with explicit auditStatus, check breakdown, and next steps)
+  const completedChecks = ran.filter((label) => !blocked.some((b) => b.startsWith(`${label} (`)));
+  const auditStatus: AuditStatus = blocked.length > 0
+    ? "blocked"
+    : failed.length > 0
+      ? "failed"
+      : skipped.length > 0
+        ? "partial"
+        : "completed";
+  const nextSteps = [...new Set([
+    ...assessment.nextSteps,
+    ...firebaseAssessment.projects.filter((p) => !p.authorizedInScope && p.authorizationPrompt).map((p) => p.authorizationPrompt!),
+  ])];
+  const reportMeta = {
+    auditStatus,
+    authRequirement: assessment.authRequirement,
+    completedChecks,
+    failedChecks: failed,
+    blockedChecks: blocked,
+    notPerformedChecks: skipped,
+    nextSteps,
+  };
+
   say(`\n=== report ===`);
   const jsonReportPath = format === "json" ? reportPath : `${base}.report.json`;
   if (format !== "json") {
     const jsonArgs = reportArgs.filter((x, idx) => !(x === "--format" || (idx > 0 && reportArgs[idx - 1] === "--format") || x === "--out" || (idx > 0 && reportArgs[idx - 1] === "--out")));
-    await reportCommand(scope, scopePath, [...jsonArgs, "--format", "json", "--out", jsonReportPath], () => undefined);
+    await reportCommand(scope, scopePath, [...jsonArgs, "--format", "json", "--out", jsonReportPath], () => undefined, reportMeta);
     artifacts["reportJson"] = jsonReportPath;
   }
-  await reportCommand(scope, scopePath, reportArgs, say);
+  await reportCommand(scope, scopePath, reportArgs, say, reportMeta);
   artifacts["report"] = reportPath;
 
   let reportSummary: BigModeRunResult["reportSummary"];
@@ -708,24 +824,34 @@ export async function runBigModeAudit(opts: AuditCommandOptions): Promise<BigMod
     const parsed = JSON.parse(readFileSync(jsonReportPath, "utf8")) as AuditReport;
     reportSummary = {
       headline: parsed.executiveSummary.headline,
+      auditStatus: parsed.auditStatus,
+      authRequirement: parsed.authRequirement,
+      checkBreakdown: parsed.checkBreakdown,
       counts: parsed.counts,
       phasesRun: parsed.phasesRun,
       notTestedCount: parsed.notTested.length,
     };
   }
 
-  say(`\nBig Mode audit complete`);
-  say(`  ran               ${ran.join(", ") || "none"}`);
-  say(`  skipped           ${skipped.join("; ")}`);
+  say(`\nBig Mode audit ${auditStatus}`);
+  say(`  completed         ${completedChecks.join(", ") || "none"}`);
+  if (failed.length > 0) say(`  failed            ${failed.join("; ")}`);
+  if (blocked.length > 0) say(`  blocked           ${blocked.join("; ")}`);
+  say(`  not performed     ${skipped.join("; ") || "none"}`);
   return {
     exitCode: ExitCode.OK,
+    auditStatus,
     targetUrl,
-    ran,
+    ran: completedChecks,
+    failed,
+    blocked,
     skipped,
     artifacts,
     reportPath,
     stackDetection,
     conditionalAuth,
+    firebaseAssessment,
+    nextSteps,
     ...(reportSummary !== undefined ? { reportSummary } : {}),
   };
 }

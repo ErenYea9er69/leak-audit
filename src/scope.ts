@@ -45,6 +45,7 @@ const TargetsSchema = z.strictObject({
   hosts: z.array(z.string().max(253).regex(HOST_PATTERN_RE, "lowercase DNS name, optional leading *.")).max(50).default([]),
   api_bases: z.array(z.string().max(500)).max(50).default([]),
   supabase_projects: z.array(z.string().regex(/^[a-z]{20}$/, "Supabase project ref is 20 lowercase letters")).max(10).default([]),
+  firebase_projects: z.array(z.string().regex(/^[a-z0-9][a-z0-9-]{4,30}$/, "Firebase project ID")).max(10).default([]),
 });
 
 const LimitsSchema = z.strictObject({
@@ -90,8 +91,8 @@ const ScopeSchema = z
     else if (end - start > MAX_WINDOW_DAYS * 86_400_000) add(["window", "end"], `window is longer than ${MAX_WINDOW_DAYS} days`);
 
     const t = s.targets;
-    if (t.hosts.length + t.api_bases.length + t.supabase_projects.length === 0) {
-      add(["targets"], "declare at least one host, api_base or supabase_project");
+    if (t.hosts.length + t.api_bases.length + t.supabase_projects.length + t.firebase_projects.length === 0) {
+      add(["targets"], "declare at least one host, api_base, supabase_project, or firebase_project");
     }
 
     t.hosts.forEach((h, i) => {
@@ -228,6 +229,7 @@ export function buildSimpleScopeDraft(params: {
       hosts: urlSupabaseRef === undefined ? [host] : [],
       api_bases: [],
       supabase_projects: urlSupabaseRef !== undefined ? [urlSupabaseRef] : [],
+      firebase_projects: [],
     },
     allowed_actions: canaryTables.length > 0 ? ["read", "canary_write"] : ["read"],
     canary_tables: canaryTables,

@@ -5,6 +5,7 @@ import type { DepsReport } from "../deps/types.js";
 import type { DnsReport } from "../dns/types.js";
 import type { EgressReport } from "../egress/types.js";
 import { RedactionError } from "../errors.js";
+import type { FirebaseAuditReport } from "../firebase/audit.js";
 import type { WebFinding } from "../web/checks.js";
 import type { InternalsReport } from "../internals/types.js";
 import type { IsolationReport } from "../isolation/types.js";
@@ -16,7 +17,7 @@ import type { SecretsReport } from "../secrets/types.js";
 import type { StorageReport } from "../storage/types.js";
 import { VERSION } from "../version.js";
 import { cweForPhaseCode, scoreSeverity, severityRank } from "./scoring.js";
-import type { AuditReport, EvidenceGrade, ReportFinding, ReportSeverity, ScopeAppendix } from "./types.js";
+import type { AuditReport, AuditStatus, EvidenceGrade, ReportFinding, ReportSeverity, ScopeAppendix } from "./types.js";
 
 export interface ReportOptions {
   scope: Scope;
@@ -30,11 +31,19 @@ export interface ReportOptions {
   storage?: StorageReport;
   secrets?: SecretsReport;
   auth?: AuthReport;
-  web?: { findings: WebFinding[]; notTested?: string[] };
+  web?: { findings: WebFinding[]; notTested?: string[]; status?: "completed" | "blocked"; blockedReason?: string };
   deps?: DepsReport;
   dns?: DnsReport;
   ai?: AiReport;
   egress?: EgressReport;
+  firebase?: FirebaseAuditReport;
+  auditStatus?: AuditStatus;
+  authRequirement?: "required" | "not_required" | "unknown";
+  completedChecks?: string[];
+  failedChecks?: string[];
+  blockedChecks?: string[];
+  notPerformedChecks?: string[];
+  nextSteps?: string[];
   now?: () => number;
 }
 
@@ -417,6 +426,27 @@ export function buildAuditReport(opts: ReportOptions): AuditReport {
     notTested.push(...opts.egress.notTested);
   }
 
+  // Firebase Firestore & Storage (authorized scope only)
+  if (opts.firebase !== undefined) {
+    for (const f of opts.firebase.findings) {
+      push({
+        phase: "firebase",
+        title: f.title,
+        object: f.object,
+        grade: f.grade,
+        severity: f.severity === "info" ? "info" : f.severity,
+        cwe: f.cwe,
+        authRequired: "none",
+        exposure: "public",
+        dataSensitivity: f.severity === "critical" ? "high" : f.severity === "high" ? "medium" : "low",
+        impact: f.detail,
+        correlationIds: [],
+        remediation: f.remediation,
+      });
+    }
+    notTested.push(...opts.firebase.notTested);
+  }
+
   // Chained finding correlation: client-exposed key/backend + proven unauthenticated DB read
   if (opts.inventory !== undefined && opts.anon !== undefined) {
     const readableTables = opts.anon.projects.flatMap((p) =>
@@ -460,14 +490,6 @@ export function buildAuditReport(opts: ReportOptions): AuditReport {
   const massAssignmentVulns = findings.filter((f) => f.phase === "mass_assignment").length;
   const exposedSecrets = findings.filter((f) => f.phase === "secrets" || (f.phase === "recon" && f.cwe === "CWE-798")).length;
 
-  const headline = bySeverity.critical > 0
-    ? `CRITICAL exposure confirmed: ${bySeverity.critical} critical and ${bySeverity.high} high finding(s).`
-    : bySeverity.high > 0
-      ? `HIGH exposure found: ${bySeverity.high} high finding(s) require remediation.`
-      : findings.length > 0
-        ? `${findings.length} finding(s) identified; no critical/high exposure confirmed in tested scope.`
-        : "No exposures confirmed in the tested scope (review Not Tested section).";
-
   const ledgerHead =
     opts.ledgerHead ??
     opts.anon?.ledgerHead ??
@@ -502,11 +524,59 @@ export function buildAuditReport(opts: ReportOptions): AuditReport {
   if (opts.dns !== undefined) phasesRun.push("dns");
   if (opts.ai !== undefined) phasesRun.push("ai");
   if (opts.egress !== undefined) phasesRun.push("egress");
+  if (opts.firebase !== undefined) phasesRun.push("firebase");
+
+  const blockedChecks = [...(opts.blockedChecks ?? [])];
+  if (opts.web?.status === "blocked" && !blockedChecks.some((b) => b.startsWith("web"))) {
+    blockedChecks.push(`web (${opts.web.blockedReason ?? "WAF/anti-bot challenge"})`);
+  }
+  const failedChecks = [...(opts.failedChecks ?? [])];
+  const notPerformedChecks = [...(opts.notPerformedChecks ?? [])];
+  const completedChecks = opts.completedChecks !== undefined
+    ? [...opts.completedChecks]
+    : [...phasesRun];
+
+  const auditStatus: AuditStatus = opts.auditStatus
+    ?? (blockedChecks.length > 0
+      ? "blocked"
+      : failedChecks.length > 0
+        ? "failed"
+        : notPerformedChecks.length > 0
+          ? "partial"
+          : "completed");
+
+  const authRequirement: AuditReport["authRequirement"] = opts.authRequirement
+    ?? (auditStatus === "blocked" ? "unknown" : "not_required");
+
+  const confirmedVulnerabilities = byGrade.PROVEN;
+  const unverifiedPotentialFindings = byGrade.TRACED + byGrade.LEAD + byGrade.UNVERIFIED;
+
+  const headline = auditStatus === "blocked"
+    ? `BLOCKED — audit could not reach target application (${blockedChecks.length} blocked check(s); incomplete assessment, do NOT treat as a pass).`
+    : auditStatus === "failed"
+      ? `FAILED — ${failedChecks.length} check(s) failed; review completed findings and errors before drawing conclusions.`
+      : bySeverity.critical > 0
+        ? `CRITICAL exposure confirmed: ${bySeverity.critical} critical and ${bySeverity.high} high finding(s).`
+        : bySeverity.high > 0
+          ? `HIGH exposure found: ${bySeverity.high} high finding(s) require remediation.`
+          : findings.length > 0
+            ? `${findings.length} finding(s) identified (${confirmedVulnerabilities} confirmed, ${unverifiedPotentialFindings} unverified); no critical/high exposure confirmed in tested scope.`
+            : auditStatus === "partial"
+              ? "PARTIAL audit — no exposures confirmed in completed checks, but some checks were not performed."
+              : "No exposures confirmed in the tested scope (review Not Tested section).";
+
+  const nextSteps = [...(opts.nextSteps ?? [])];
+  if (auditStatus === "blocked" && nextSteps.length === 0) {
+    nextSteps.push("Request an authorized audit allowlist or bypass rule from the target owner (do not bypass WAF/anti-bot protections).");
+    nextSteps.push("Request a staging URL without anti-bot restrictions and resume the audit using preserved evidence.");
+  }
 
   const report: AuditReport = {
     schema: 1,
     tool: `stranger-test ${VERSION}`,
     generatedAt: new Date(now()).toISOString(),
+    auditStatus,
+    authRequirement,
     phasesRun,
     executiveSummary: {
       headline,
@@ -515,12 +585,22 @@ export function buildAuditReport(opts: ReportOptions): AuditReport {
       massAssignmentVulns,
       exposedSecrets,
       businessImpact:
-        strangerCanRead + crossAccountLeaks + exposedSecrets > 0
-          ? "Unauthorized users or anonymous visitors can read sensitive data or obtain privileged credentials, creating breach, privacy, and compliance risk. Note: write exposure is proven on declared canary_* tables only; real-table write risk is TRACED via SQL/policy review."
-          : massAssignmentVulns > 0
-            ? "The mass-assignment write mechanism was proven on a declared canary_* table. Review real-table write policies/grants (TRACED) and out-of-scope items."
-            : "Limited exposure observed within the tested scope; address remaining configuration gaps and review out-of-scope items.",
+        auditStatus === "blocked"
+          ? "Application checks were blocked by a WAF or anti-bot challenge. Previously collected DNS/header evidence is preserved, but application-level security and authentication requirements remain UNKNOWN until access is provided."
+          : strangerCanRead + crossAccountLeaks + exposedSecrets > 0
+            ? "Unauthorized users or anonymous visitors can read sensitive data or obtain privileged credentials, creating breach, privacy, and compliance risk. Note: write exposure is proven on declared canary_* tables only; real-table write risk is TRACED via SQL/policy review."
+            : massAssignmentVulns > 0
+              ? "The mass-assignment write mechanism was proven on a declared canary_* table. Review real-table write policies/grants (TRACED) and out-of-scope items."
+              : "Limited exposure observed within the tested scope; address remaining configuration gaps and review out-of-scope items.",
       topFindings: findings.slice(0, 5).map((f) => ({ id: f.id, severity: f.severity, grade: f.grade, title: f.title, object: f.object })),
+    },
+    checkBreakdown: {
+      completedChecks,
+      failedChecks,
+      blockedChecks,
+      notPerformedChecks,
+      confirmedVulnerabilities,
+      unverifiedPotentialFindings,
     },
     counts: {
       total: findings.length,
@@ -529,6 +609,7 @@ export function buildAuditReport(opts: ReportOptions): AuditReport {
     },
     findings,
     notTested: [...new Set(notTested)],
+    nextSteps,
     appendix,
   };
 

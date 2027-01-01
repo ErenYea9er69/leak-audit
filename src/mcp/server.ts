@@ -15,6 +15,23 @@ import type {
 const SUPPORTED_PROTOCOL_VERSIONS = ["2025-03-26", "2024-11-05"] as const;
 const MAX_FRAME_BYTES = 16 * 1024 * 1024;
 
+function redactDeep(value: unknown, redactor: ReturnType<typeof createRedactor>, depth = 0, key?: string): unknown {
+  if (depth > 25) return "[TRUNCATED_DEPTH]";
+  if (typeof value === "string") {
+    if (key === "sha256" && /^[0-9a-f]{64}$/i.test(value)) return value;
+    return redactor.text(value);
+  }
+  if (Array.isArray(value)) return value.map((item) => redactDeep(item, redactor, depth + 1));
+  if (typeof value === "object" && value !== null) {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[k] = redactDeep(v, redactor, depth + 1, k);
+    }
+    return out;
+  }
+  return value;
+}
+
 interface JsonRpcRequest {
   jsonrpc: "2.0";
   id?: string | number | null;
@@ -109,8 +126,8 @@ export function createBigModeMcpEngine(
       }
 
       const output = await tool.execute(parsed.data, makeContext());
-      const redactedJson = redactor.text(JSON.stringify(output, null, 2));
-      const cleanStructured = JSON.parse(redactedJson) as Record<string, unknown>;
+      const cleanStructured = redactDeep(output, redactor) as Record<string, unknown>;
+      const redactedJson = JSON.stringify(cleanStructured, null, 2);
       return {
         content: [{ type: "text", text: redactedJson }],
         structuredContent: cleanStructured,
