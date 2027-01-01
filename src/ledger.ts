@@ -199,8 +199,7 @@ export function createLedger(scope: Scope, opts: LedgerOptions = {}): Ledger {
   const ledgerPath = join(dir, LEDGER_FILE);
   const capturesDir = join(dir, CAPTURES_DIR);
   const lockPath = join(dir, LOCK_FILE);
-  // The people named in the scope file are known, so they are masked wherever they appear in free text.
-  const redactor = opts.redactor ?? createRedactor({ extraTerms: [scope.authorization.owner_name, scope.emergency_contact.name] });
+  const redactor = opts.redactor ?? createRedactor();
   const now = opts.now ?? Date.now;
   const put = opts.write ?? ((fd: number, data: Uint8Array) => writeSync(fd, data));
   const engagement = engagementId(scope);

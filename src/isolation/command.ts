@@ -71,7 +71,7 @@ export async function isolateCommand(
 
   const ledger = createLedger(scope, { dir: `${resolve(scopePath)}.evidence` });
   const recorder = createRecorder(guard, ledger);
-  const redactor = createRedactor({ extraTerms: [scope.authorization.owner_name, scope.emergency_contact.name] });
+  const redactor = createRedactor();
 
   let report;
   try {

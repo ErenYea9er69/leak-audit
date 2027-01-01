@@ -205,7 +205,7 @@ export async function anonCommand(scope: Scope, scopePath: string, guard: Guard,
 
   const ledger = createLedger(scope, { dir: `${resolve(scopePath)}.evidence` });
   const recorder = createRecorder(guard, ledger);
-  const redactor = createRedactor({ extraTerms: [scope.authorization.owner_name, scope.emergency_contact.name] });
+  const redactor = createRedactor();
 
   const parsedUrl = new URL(url);
   const isDirectSupabaseUrl = /^[a-z]{20}\.supabase\.co$/.test(parsedUrl.hostname.toLowerCase());

@@ -27,23 +27,13 @@ export const MAX_REQUESTS_CAP = 2000;
 export const MAX_RPS_CAP = 5;
 const MAX_SCOPE_FILE_BYTES = 256 * 1024;
 
-// No control or format characters (newlines, ANSI escapes, bidi overrides): these strings end up in terminals and reports.
-const PLAIN = /^[^\p{Cc}\p{Cf}]*$/u;
-const isPlain = (s: string): boolean => PLAIN.test(s);
-const text = z.string().trim().min(1).max(200).refine(isPlain, "must not contain control characters");
-const email = z.email().max(254);
 // The prefix is a safety rule, not style: a typo such as `profiles` in this list would make the guard accept DELETE and
 // PATCH against a real table. A table that is not called canary_* can never be written to, whatever the scope says.
 const tableName = z.string().regex(/^canary_[a-z0-9_]{1,56}$/, "canary tables must be named canary_<something>: lowercase letters, digits, underscore");
 
 const AuthorizationSchema = z.strictObject({
-  owner_name: text,
-  owner_email: email,
-  permission_ref: z.string().trim().min(3).max(300).refine(isPlain, "must not contain control characters"),
-  granted_on: z
-    .string()
-    .regex(/^\d{4}-\d{2}-\d{2}$/, "use YYYY-MM-DD")
-    .refine((s) => new Date(`${s}T00:00:00Z`).toISOString().startsWith(s), "not a real calendar date"),
+  authorized: z.literal(true, { message: "explicit confirmation of ownership or authorization (authorized: true) is required" }),
+  authorized_at: z.iso.datetime({ offset: true }),
 });
 
 const WindowSchema = z.strictObject({
@@ -60,12 +50,6 @@ const TargetsSchema = z.strictObject({
 const LimitsSchema = z.strictObject({
   max_requests: z.number().int().min(1).max(MAX_REQUESTS_CAP),
   max_requests_per_second: z.number().positive().max(MAX_RPS_CAP),
-});
-
-const ContactSchema = z.strictObject({
-  name: text,
-  email,
-  phone: z.string().regex(/^\+[1-9]\d{6,14}$/, "E.164 phone number, for example +21620123456").optional(),
 });
 
 const TempAccountsPolicySchema = z.strictObject({
@@ -89,14 +73,13 @@ const ScopeSchema = z
     version: z.literal(1),
     authorization: AuthorizationSchema,
     window: WindowSchema,
-    environment: z.enum(["production", "staging", "preview"]),
+    environment: z.enum(["auto", "production", "staging", "preview", "development", "unknown"]).default("auto"),
     targets: TargetsSchema,
-    allowed_actions: z.array(z.enum(["read", "canary_write", "temp_account_test"])).min(1).max(3),
+    allowed_actions: z.array(z.enum(["read", "canary_write", "temp_account_test"])).min(1).max(3).default(["read"]),
     canary_tables: z.array(tableName).max(20).default([]),
     read_only_post_rpcs: z.array(z.string().regex(/^[a-z_][a-z0-9_]{0,62}$/i, "RPC name must be a plain identifier")).max(100).optional(),
     temp_accounts: TempAccountsPolicySchema.optional(),
     limits: LimitsSchema,
-    emergency_contact: ContactSchema,
   })
   .superRefine((s, ctx) => {
     const add = (path: (string | number)[], message: string) => ctx.addIssue({ code: "custom", path, message });
@@ -105,10 +88,6 @@ const ScopeSchema = z
     const end = Date.parse(s.window.end);
     if (end <= start) add(["window", "end"], "must be after window.start");
     else if (end - start > MAX_WINDOW_DAYS * 86_400_000) add(["window", "end"], `window is longer than ${MAX_WINDOW_DAYS} days`);
-    // Compare in UTC: a start written as 2026-12-18T00:30:00+05:00 is still 2026-12-17 in UTC.
-    if (end > start && s.authorization.granted_on > new Date(start).toISOString().slice(0, 10)) {
-      add(["authorization", "granted_on"], "permission must be granted on or before window.start");
-    }
 
     const t = s.targets;
     if (t.hosts.length + t.api_bases.length + t.supabase_projects.length === 0) {
@@ -140,7 +119,6 @@ const ScopeSchema = z
       if (u.protocol !== "https:") add(path, "must be https");
       if (u.username || u.password || u.search || u.hash) add(path, "no credentials, query string or fragment");
       if (u.port) add(path, "no port; non-default ports are never contacted");
-      // URL() silently resolves "/v1/../" to "/", which would widen the target to the whole host.
       const rawPath = /^https:\/\/[^/?#]+(\/[^?#]*)?/i.exec(b)?.[1] ?? "";
       if (b.includes("\\")) add(path, "backslashes are not allowed; URL() would silently turn them into slashes");
       else if (rawPath !== "" && rawPath !== u.pathname) add(path, "path must be written in canonical form (no dot segments, backslashes or odd encodings)");
@@ -154,7 +132,6 @@ const ScopeSchema = z
 
     if (new Set(s.allowed_actions).size !== s.allowed_actions.length) add(["allowed_actions"], "duplicate action");
     if (s.allowed_actions.includes("canary_write")) {
-      if (s.emergency_contact.phone === undefined) add(["emergency_contact", "phone"], "canary_write requires a real E.164 emergency phone number");
       if (s.canary_tables.length === 0) add(["canary_tables"], "canary_write requires at least one canary table");
       if (t.supabase_projects.length === 0) add(["targets", "supabase_projects"], "canary_write requires a Supabase project");
     }
@@ -201,15 +178,64 @@ export type TempAccountsPolicy = z.infer<typeof TempAccountsPolicySchema>;
 // Only objects produced by parseScope are accepted by createGuard. A hand-built object is rejected.
 const validated = new WeakSet<object>();
 
-// Where a scope was loaded from. Lets the guard find the STOP file and the usage file next to it by default.
 const sources = new WeakMap<object, string>();
 export function scopeSource(scope: Scope): string | undefined {
   return sources.get(scope);
 }
 
-/** Identifies one engagement: who authorised it and when. Targets and limits can change without resetting the budget. */
+/** Identifies one engagement: authorization confirmation + window. */
 export function engagementId(scope: Scope): string {
   return createHash("sha256").update(JSON.stringify([scope.authorization, scope.window])).digest("hex").slice(0, 32);
+}
+
+/** Build a validated minimal scope draft from just a target URL and explicit authorization confirmation. */
+export function buildSimpleScopeDraft(params: {
+  targetUrl: string;
+  authorized: true;
+  days?: number;
+  maxRequests?: number;
+  maxRequestsPerSecond?: number;
+  canaryTables?: readonly string[];
+  nowMs?: number;
+}): Scope {
+  let u: URL;
+  try {
+    u = new URL(params.targetUrl);
+  } catch {
+    throw new ScopeInvalidError(`invalid target URL: ${params.targetUrl}`);
+  }
+  if (u.protocol !== "https:" || u.username || u.password || u.port) {
+    throw new ScopeInvalidError("target URL must be an https URL without credentials or non-default port");
+  }
+  const host = u.hostname.toLowerCase();
+  const urlSupabaseRef = /^([a-z]{20})\.supabase\.co$/.exec(host)?.[1];
+  const nowMs = params.nowMs ?? Date.now();
+  const start = new Date(nowMs - 60_000);
+  const days = Math.min(Math.max(params.days ?? 7, 1), MAX_WINDOW_DAYS);
+  const canaryTables = [...(params.canaryTables ?? [])];
+  return parseScope({
+    version: 1,
+    authorization: {
+      authorized: params.authorized,
+      authorized_at: start.toISOString(),
+    },
+    window: {
+      start: start.toISOString(),
+      end: new Date(nowMs + days * 86_400_000).toISOString(),
+    },
+    environment: "auto",
+    targets: {
+      hosts: urlSupabaseRef === undefined ? [host] : [],
+      api_bases: [],
+      supabase_projects: urlSupabaseRef !== undefined ? [urlSupabaseRef] : [],
+    },
+    allowed_actions: canaryTables.length > 0 ? ["read", "canary_write"] : ["read"],
+    canary_tables: canaryTables,
+    limits: {
+      max_requests: params.maxRequests ?? 200,
+      max_requests_per_second: params.maxRequestsPerSecond ?? 2,
+    },
+  });
 }
 
 function deepFreeze<T>(o: T): T {
@@ -230,13 +256,13 @@ export function parseScope(raw: unknown): Scope {
   }
   const auth = (raw as Record<string, unknown>)["authorization"];
   if (auth === undefined || auth === null) {
-    throw new AuthorizationMissingError("authorization record is missing; no scope, no scan");
+    throw new AuthorizationMissingError("authorization confirmation is missing; confirm authorized: true to proceed");
   }
   const result = ScopeSchema.safeParse(raw);
   if (!result.success) {
     const authIssues = result.error.issues.filter((i) => i.path[0] === "authorization");
     if (authIssues.length > 0) {
-      throw new AuthorizationMissingError(`authorization record is incomplete: ${formatIssues(authIssues)}`, {
+      throw new AuthorizationMissingError(`authorization confirmation is invalid: ${formatIssues(authIssues)}`, {
         issues: authIssues,
       });
     }
@@ -266,14 +292,13 @@ export function loadScope(path: string): Scope {
     if (e instanceof StrangerTestError) throw e;
     throw new ScopeNotFoundError(`cannot read scope file ${path}: ${(e as Error).message}`);
   }
-  content = content.replace(/^\uFEFF/, ""); // Notepad and some editors write a BOM; JSON.parse rejects it
+  content = content.replace(/^\uFEFF/, "");
   let raw: unknown;
   try {
     raw = JSON.parse(content);
   } catch (e) {
     throw new ScopeInvalidError(`${path} is not valid JSON: ${(e as Error).message}`);
   }
-  // JSON.parse keeps the last of two equal keys without a word. In a legal boundary that must not be silent.
   const dup = findDuplicateKey(content);
   if (dup !== null) throw new ScopeInvalidError(`${path} has the key ${dup} twice; keep one`);
   const scope = parseScope(raw);
@@ -308,7 +333,7 @@ export function findDuplicateKey(src: string): string | null {
         if (seen.has(key)) return here;
         seen.add(key);
         skip();
-        i++; // the colon
+        i++;
         const d = value(here);
         if (d !== null) return d;
       }

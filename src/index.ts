@@ -1,7 +1,7 @@
 export * from "./errors.js";
 export { createGuard, embedPaths } from "./guard.js";
 export type { Approved, Guard, GuardOptions, GuardRequest, GuardResponse } from "./guard.js";
-export { assertWindowOpen, findDuplicateKey, loadScope, parseScope, windowBounds } from "./scope.js";
+export { buildSimpleScopeDraft, assertWindowOpen, findDuplicateKey, loadScope, parseScope, windowBounds } from "./scope.js";
 export { fileBudget, memoryBudget } from "./budget.js";
 export type { BudgetStore, Reservation } from "./budget.js";
 export { isPublicAddress } from "./resolve.js";
@@ -200,4 +200,16 @@ export type {
   TempAccountLifecycleOptions,
   TempAccountRecord,
 } from "./auth/conditional.js";
+export { detectStackAndEnvironment, summarizeStackDetection } from "./detect/stack.js";
+export type {
+  DeploymentEnvironment,
+  DetectionConfidence,
+  DetectionEvidence,
+  ProviderCategory,
+  ProviderDetection,
+  RecommendedCheck,
+  SkippedProviderCheck,
+  StackDetectionInput,
+  StackDetectionReport,
+} from "./detect/stack.js";
 export type { TempAccountsPolicy } from "./scope.js";

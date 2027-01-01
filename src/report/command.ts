@@ -65,7 +65,7 @@ export async function reportCommand(
     } else throw new UsageError(`unknown option for report: ${f}`);
   }
 
-  const redactor = createRedactor({ extraTerms: [scope.authorization.owner_name, scope.emergency_contact.name] });
+  const redactor = createRedactor();
   const report = buildAuditReport({
     scope,
     redactor,

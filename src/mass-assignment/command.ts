@@ -91,7 +91,7 @@ export async function massAssignmentCommand(
     if (size > MAX_INPUT_BYTES) throw new UsageError(`UI bundle ${path} is larger than ${MAX_INPUT_BYTES} bytes`);
     return { name: path, content: readFileSync(path, "utf8") };
   });
-  const redactor = createRedactor({ extraTerms: [scope.authorization.owner_name, scope.emergency_contact.name] });
+  const redactor = createRedactor();
   const ledger = createLedger(scope, { redactor });
   let report: MassAssignmentReport;
   try {

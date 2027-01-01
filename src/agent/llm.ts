@@ -13,13 +13,14 @@ export const AgentDecisionSchema = z.strictObject({
       arguments: z.record(z.string(), z.unknown()),
       isRetryWithAdjustedParams: z.boolean().default(false),
     })
+    .nullable()
     .optional(),
-  finalSummary: z.string().min(1).max(8000).optional(),
+  finalSummary: z.string().min(1).max(8000).nullable().optional(),
 }).superRefine((d, ctx) => {
-  if (d.status === "continue" && d.nextAction === undefined) {
+  if (d.status === "continue" && !d.nextAction) {
     ctx.addIssue({ code: "custom", path: ["nextAction"], message: "nextAction is required when status is 'continue'" });
   }
-  if (d.status === "stop" && (d.finalSummary === undefined || d.finalSummary.trim() === "")) {
+  if (d.status === "stop" && (!d.finalSummary || d.finalSummary.trim() === "")) {
     ctx.addIssue({ code: "custom", path: ["finalSummary"], message: "finalSummary is required when status is 'stop'" });
   }
 });
@@ -196,7 +197,7 @@ export function createLlmClient(config: LlmProviderConfig, fetchImpl: typeof fet
       }
 
       let res!: Response;
-      for (let rateAttempt = 0; rateAttempt <= 2; rateAttempt++) {
+      for (let rateAttempt = 0; rateAttempt <= 3; rateAttempt++) {
         try {
           res = await fetchImpl(`${config.baseUrl}/chat/completions`, {
             method: "POST",
@@ -216,11 +217,11 @@ export function createLlmClient(config: LlmProviderConfig, fetchImpl: typeof fet
         } catch (e) {
           throw new TransportError(`LLM request failed: ${(e as Error).message}`);
         }
-        if (res.status !== 429 || rateAttempt === 2) break;
+        if (res.status !== 429 || rateAttempt === 3) break;
         const retryAfterSec = Number(res.headers.get("retry-after"));
         const waitMs = Number.isFinite(retryAfterSec) && retryAfterSec > 0
-          ? Math.min(retryAfterSec * 1000, 8000)
-          : 2000 * (rateAttempt + 1);
+          ? Math.min(retryAfterSec * 1000, 15_000)
+          : 4000 * (rateAttempt + 1);
         await new Promise<void>((r) => setTimeout(r, waitMs));
       }
       if (!res.ok) {

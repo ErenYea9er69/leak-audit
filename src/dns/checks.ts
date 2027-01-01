@@ -170,7 +170,7 @@ export function analyzeDnsSnapshot(snapshot: DnsSnapshot, nowMs: number = Date.n
         remediation: "Serve a complete certificate chain issued by a trusted CA matching the requested hostname.",
       });
     }
-    if (snapshot.tls.protocol && /^(TLSv1(\.0|\.1)?|SSLv)/i.test(snapshot.tls.protocol)) {
+    if (snapshot.tls.protocol && /^(?:TLSv1(?:\.0|\.1)?|SSLv\d(?:\.\d)?)$/i.test(snapshot.tls.protocol.trim())) {
       push({
         code: "tls_weak_protocol",
         severity: "medium",

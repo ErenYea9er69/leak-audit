@@ -25,9 +25,8 @@ export interface ReportFinding {
 }
 
 export interface ScopeAppendix {
-  ownerRef: string;
-  permissionRef: string;
-  grantedOn: string;
+  authorized: boolean;
+  authorizedAt: string;
   windowStart: string;
   windowEnd: string;
   environment: string;

@@ -17,10 +17,8 @@ export interface VerifiedScopeSummary {
   scopePath: string;
   evidenceDir: string;
   killFile: string;
-  ownerName: string;
-  ownerEmail: string;
-  permissionRef: string;
-  grantedOn: string;
+  authorized: boolean;
+  authorizedAt: string;
   windowStart: string;
   windowEnd: string;
   windowOpen: boolean;
@@ -181,10 +179,8 @@ export function verifyScopeAuthorization(
     scopePath,
     evidenceDir,
     killFile,
-    ownerName: scope.authorization.owner_name,
-    ownerEmail: scope.authorization.owner_email,
-    permissionRef: scope.authorization.permission_ref,
-    grantedOn: scope.authorization.granted_on,
+    authorized: scope.authorization.authorized,
+    authorizedAt: scope.authorization.authorized_at,
     windowStart: scope.window.start,
     windowEnd: scope.window.end,
     windowOpen,

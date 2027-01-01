@@ -477,9 +477,8 @@ export function buildAuditReport(opts: ReportOptions): AuditReport {
     opts.auth?.ledgerHead;
 
   const appendix: ScopeAppendix = {
-    ownerRef: opts.scope.authorization.permission_ref,
-    permissionRef: opts.scope.authorization.permission_ref,
-    grantedOn: opts.scope.authorization.granted_on,
+    authorized: opts.scope.authorization.authorized,
+    authorizedAt: opts.scope.authorization.authorized_at,
     windowStart: opts.scope.window.start,
     windowEnd: opts.scope.window.end,
     environment: opts.scope.environment,

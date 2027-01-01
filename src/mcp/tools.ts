@@ -21,6 +21,8 @@ import type { AnonReport } from "../anon/types.js";
 import { runIsolation } from "../isolation/run.js";
 import { writeIsolationReportFile } from "../isolation/report.js";
 import { fileBudget } from "../budget.js";
+import { detectStackAndEnvironment, summarizeStackDetection } from "../detect/stack.js";
+import type { DnsSnapshot } from "../dns/types.js";
 import { depsCommand } from "../deps/command.js";
 import { dnsCommand } from "../dns/command.js";
 import { egressCommand } from "../egress/command.js";
@@ -102,19 +104,14 @@ export function buildBigModeTools(): McpToolDefinition[] {
     defineTool({
       name: "scope_init",
       title: "Initialize Authorized Scope",
-      description: "Create a validated owner-approved scope.json file. Never invents owner, email, or permission reference.",
+      description: "Create a validated scope.json using only target_url and explicit ownership/authorization confirmation (authorized: true). Environment and infrastructure are detected automatically.",
       requiresSessionAuth: true,
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
       schema: z.strictObject({
         target_url: z.string().url().describe("Exact https origin URL of the target"),
-        owner_name: z.string().min(1),
-        owner_email: z.string().email(),
-        permission_ref: z.string().min(3),
-        environment: z.enum(["production", "staging", "preview"]),
-        supabase_ref: z.string().regex(/^[a-z]{20}$/).optional(),
+        authorized: z.literal(true).describe("Explicit confirmation that you own or are authorized to audit this target"),
         days: z.number().int().min(1).max(30).default(7),
         canary_tables: z.array(z.string().regex(/^canary_[a-z0-9_]{1,56}$/)).default([]),
-        emergency_phone: z.string().regex(/^\+[1-9]\d{6,14}$/).optional(),
         max_requests: z.number().int().min(1).max(2000).default(200),
         max_requests_per_second: z.number().positive().max(5).default(2),
         out_path: z.string().min(1).default("scope.json"),
@@ -126,41 +123,27 @@ export function buildBigModeTools(): McpToolDefinition[] {
         }
         const host = u.hostname.toLowerCase();
         const urlRef = /^([a-z]{20})\.supabase\.co$/.exec(host)?.[1];
-        if (urlRef !== undefined && args.supabase_ref !== undefined && urlRef !== args.supabase_ref) {
-          throw new UsageError("supabase_ref does not match target_url");
-        }
-        const supabaseRef = args.supabase_ref ?? urlRef;
-        if (args.canary_tables.length > 0 && args.emergency_phone === undefined) {
-          throw new UsageError("canary_tables requires emergency_phone in E.164 format");
-        }
         const nowMs = Date.now();
         const start = new Date(nowMs - 60_000);
         const draft = {
           version: 1 as const,
           authorization: {
-            owner_name: args.owner_name,
-            owner_email: args.owner_email,
-            permission_ref: args.permission_ref,
-            granted_on: start.toISOString().slice(0, 10),
+            authorized: args.authorized,
+            authorized_at: start.toISOString(),
           },
           window: {
             start: start.toISOString(),
             end: new Date(nowMs + args.days * 86_400_000).toISOString(),
           },
-          environment: args.environment,
+          environment: "auto" as const,
           targets: {
             hosts: urlRef === undefined ? [host] : [],
             api_bases: [],
-            supabase_projects: supabaseRef !== undefined ? [supabaseRef] : [],
+            supabase_projects: urlRef !== undefined ? [urlRef] : [],
           },
           allowed_actions: args.canary_tables.length > 0 ? ["read", "canary_write"] : ["read"],
           canary_tables: args.canary_tables,
           limits: { max_requests: args.max_requests, max_requests_per_second: args.max_requests_per_second },
-          emergency_contact: {
-            name: args.owner_name,
-            email: args.owner_email,
-            ...(args.emergency_phone !== undefined ? { phone: args.emergency_phone } : {}),
-          },
         };
         parseScope(draft);
         const outPath = resolve(args.out_path);
@@ -171,6 +154,7 @@ export function buildBigModeTools(): McpToolDefinition[] {
           scopePath: outPath,
           engagementId: engagementId(loaded),
           targets: loaded.targets,
+          environment: loaded.environment,
           allowedActions: loaded.allowed_actions,
           window: loaded.window,
         };
@@ -336,7 +320,7 @@ export function buildBigModeTools(): McpToolDefinition[] {
         const target = resolveTargetUrlFromScope(verified.scope, args.target_url);
         const ledger = createLedger(verified.scope, { dir: verified.evidenceDir });
         const recorder = createRecorder(verified.guard, ledger);
-        const redactor = createRedactor({ extraTerms: [verified.scope.authorization.owner_name, verified.scope.emergency_contact.name] });
+        const redactor = createRedactor();
         const result = await runRecon({
           guard: verified.guard,
           recorder,
@@ -435,8 +419,7 @@ export function buildBigModeTools(): McpToolDefinition[] {
         for (const u of args.rate_limit_urls) cliArgs.push("--rate-limit-url", u);
         if (args.rate_limit_attempts !== undefined) cliArgs.push("--rate-limit-attempts", String(args.rate_limit_attempts));
         const { logs, say } = makeLogCollector("auth_audit", ctx);
-        const ownerTerms = [verified.scope.authorization.owner_name, verified.scope.emergency_contact.name];
-        await authCommand(verified.scopePath, cliArgs, ownerTerms, say, wantsLive ? { scope: verified.scope, guard: verified.guard } : undefined);
+        await authCommand(verified.scopePath, cliArgs, [], say, wantsLive ? { scope: verified.scope, guard: verified.guard } : undefined);
         return { ok: true, outPath, report: readJsonIfExists(outPath), logs };
       },
     }),
@@ -704,8 +687,7 @@ export function buildBigModeTools(): McpToolDefinition[] {
         for (const p of args.private_paths) cliArgs.push("--private-path", p);
         if (args.anon_key_env) cliArgs.push("--anon-key-env", args.anon_key_env);
         const { logs, say } = makeLogCollector("storage_audit", ctx);
-        const ownerTerms = [verified.scope.authorization.owner_name, verified.scope.emergency_contact.name];
-        await storageCommand(verified.scopePath, cliArgs, ownerTerms, say, wantsLive ? { scope: verified.scope, guard: verified.guard } : undefined);
+        await storageCommand(verified.scopePath, cliArgs, [], say, wantsLive ? { scope: verified.scope, guard: verified.guard } : undefined);
         return { ok: true, outPath, report: readJsonIfExists(outPath), logs };
       },
     }),
@@ -737,8 +719,7 @@ export function buildBigModeTools(): McpToolDefinition[] {
         for (const sc of args.schemas) cliArgs.push("--schema", sc);
         if (args.anon_report_path) cliArgs.push("--anon-report", args.anon_report_path);
         const { logs, say } = makeLogCollector("internals_audit", ctx);
-        const ownerTerms = [loaded.scope.authorization.owner_name, loaded.scope.emergency_contact.name];
-        await internalsCommand(loaded.scopePath, cliArgs, ownerTerms, say);
+        await internalsCommand(loaded.scopePath, cliArgs, [], say);
         return { ok: true, outPath, report: readJsonIfExists(outPath), logs };
       },
     }),
@@ -764,8 +745,7 @@ export function buildBigModeTools(): McpToolDefinition[] {
         for (const r of args.repo_paths) cliArgs.push("--repo", r);
         if (args.history_path) cliArgs.push("--history", args.history_path);
         const { logs, say } = makeLogCollector("secrets_scan", ctx);
-        const ownerTerms = [loaded.scope.authorization.owner_name, loaded.scope.emergency_contact.name];
-        await secretsCommand(loaded.scopePath, cliArgs, ownerTerms, say);
+        await secretsCommand(loaded.scopePath, cliArgs, [], say);
         return { ok: true, outPath, report: readJsonIfExists(outPath), logs };
       },
     }),
@@ -797,6 +777,50 @@ export function buildBigModeTools(): McpToolDefinition[] {
         const { logs, say } = makeLogCollector("deps_supply_chain", ctx);
         await depsCommand(loaded.scopePath, cliArgs, say);
         return { ok: true, outPath, report: readJsonIfExists(outPath), logs };
+      },
+    }),
+
+    defineTool({
+      name: "stack_detect",
+      title: "Detect Environment & Infrastructure Stack",
+      description: "Automatically detect deployment environment (production/staging/preview/development/unknown), hosting, backend, database (Neon/Supabase/Postgres/MySQL/PlanetScale/MongoDB/Turso/Firebase/etc.), auth, storage, and external services from reliable evidence only. Never prints secret values.",
+      requiresSessionAuth: true,
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+      schema: z.strictObject({
+        scope_path: scopePathField.optional(),
+        target_url: z.string().url().optional(),
+        inventory_path: z.string().min(1).optional(),
+        dns_snapshot_path: z.string().min(1).optional(),
+        package_jsons: z.array(z.string().min(1)).default([]),
+        lockfiles: z.array(z.string().min(1)).default([]),
+        source_files: z.array(z.string().min(1)).default([]),
+        config_files: z.array(z.string().min(1)).default([]),
+        env_var_names: z.array(z.string().min(1)).default([]),
+        headers: z.record(z.string(), z.string()).optional(),
+        html_snippet: z.string().max(200_000).optional(),
+        out_path: z.string().min(1).optional(),
+      }),
+      async execute(args, ctx) {
+        const loaded = loadScopeWithoutWindowCheck(resolveScopeArg(args.scope_path, ctx));
+        const targetUrl = resolveTargetUrlFromScope(loaded.scope, args.target_url);
+        const inventory = args.inventory_path ? (readJsonIfExists(resolve(args.inventory_path)) as Inventory | undefined) : undefined;
+        const dnsSnapshot = args.dns_snapshot_path ? (readJsonIfExists(resolve(args.dns_snapshot_path)) as DnsSnapshot | undefined) : undefined;
+        const readList = (paths: string[]) => paths.map((p) => ({ name: p, content: readFileSync(resolve(p), "utf8") }));
+        const report = detectStackAndEnvironment({
+          targetUrl,
+          ...(args.headers !== undefined ? { headers: args.headers } : {}),
+          ...(args.html_snippet !== undefined ? { html: args.html_snippet } : {}),
+          ...(inventory !== undefined ? { inventory } : {}),
+          ...(dnsSnapshot !== undefined ? { dnsSnapshot } : {}),
+          ...(args.package_jsons.length > 0 ? { packageJsons: readList(args.package_jsons) } : {}),
+          ...(args.lockfiles.length > 0 ? { lockfiles: readList(args.lockfiles) } : {}),
+          ...(args.source_files.length > 0 ? { sourceFiles: readList(args.source_files) } : {}),
+          ...(args.config_files.length > 0 ? { configFiles: readList(args.config_files) } : {}),
+          ...(args.env_var_names.length > 0 ? { envVarNames: args.env_var_names } : {}),
+        });
+        const outPath = resolve(args.out_path ?? `${loaded.scopePath}.stack.json`);
+        writeJsonAtomic(outPath, report);
+        return { ok: true, outPath, summary: summarizeStackDetection(report), report };
       },
     }),
 
@@ -1046,7 +1070,7 @@ export function buildBigModeTools(): McpToolDefinition[] {
         const inventory = args.inventory_path ? (readJsonIfExists(resolve(args.inventory_path)) as Inventory | undefined) : undefined;
         const anon = args.anon_report_path ? (readJsonIfExists(resolve(args.anon_report_path)) as AnonReport | undefined) : undefined;
         const web = args.web_report_path
-          ? (readJsonIfExists(resolve(args.web_report_path)) as { observations?: Array<{ path: string; headStatus: number | null; optionsStatus: number | null }> } | undefined)
+          ? (readJsonIfExists(resolve(args.web_report_path)) as { observations?: Array<{ path: string; headStatus: number | null; optionsStatus: number | null; headerNames?: string[] }> } | undefined)
           : undefined;
         const assessment = detectAuthRequirement({
           targetOrigin,
@@ -1105,7 +1129,6 @@ export function buildBigModeTools(): McpToolDefinition[] {
         }
         const targetOrigin = new URL(resolveTargetUrlFromScope(verified.scope, args.target_url)).origin;
         const { logs, say } = makeLogCollector("temp_account_run", ctx);
-        const ownerTerms = [verified.scope.authorization.owner_name, verified.scope.emergency_contact.name];
         const isoOutPath = resolve(args.out_path ?? `${verified.scopePath}.isolation.json`);
 
         const lifecycle = await runWithTempAccounts(
@@ -1114,7 +1137,7 @@ export function buildBigModeTools(): McpToolDefinition[] {
             const config = buildTempAccountIsolationConfig(targetOrigin, args.protected_routes, roles, accounts);
             const ledger = createLedger(verified.scope, { dir: verified.evidenceDir });
             const recorder = createRecorder(verified.guard, ledger);
-            const redactor = createRedactor({ extraTerms: ownerTerms });
+            const redactor = createRedactor();
             const report = await runIsolation({ guard: verified.guard, recorder, redactor, config, ledger });
             writeIsolationReportFile(isoOutPath, report);
             return report;

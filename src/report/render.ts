@@ -61,7 +61,7 @@ export function renderMarkdown(r: AuditReport): string {
   lines.push(``);
   lines.push(`## Scope Appendix`);
   lines.push(``);
-  lines.push(`- **Authorization Ref:** ${r.appendix.permissionRef} (granted ${r.appendix.grantedOn})`);
+  lines.push(`- **Authorized:** ${r.appendix.authorized ? "yes" : "no"} (confirmed ${r.appendix.authorizedAt})`);
   lines.push(`- **Window:** ${r.appendix.windowStart} to ${r.appendix.windowEnd}`);
   lines.push(`- **Environment:** ${r.appendix.environment}`);
   lines.push(`- **Allowed Actions:** ${r.appendix.allowedActions.join(", ")}`);
@@ -142,7 +142,7 @@ ${detailCards}
 <ul>${notTested}</ul>
 <h2>Scope Appendix</h2>
 <ul>
-<li><strong>Authorization Ref:</strong> ${escHtml(r.appendix.permissionRef)} (granted ${escHtml(r.appendix.grantedOn)})</li>
+<li><strong>Authorized:</strong> ${r.appendix.authorized ? "yes" : "no"} (confirmed ${escHtml(r.appendix.authorizedAt)})</li>
 <li><strong>Window:</strong> ${escHtml(r.appendix.windowStart)} to ${escHtml(r.appendix.windowEnd)}</li>
 <li><strong>Environment:</strong> ${escHtml(r.appendix.environment)}</li>
 <li><strong>Limits:</strong> ${r.appendix.maxRequests} requests, ${r.appendix.maxRps}/s</li>

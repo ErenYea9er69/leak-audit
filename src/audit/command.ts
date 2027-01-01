@@ -1,6 +1,7 @@
 import { existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { buildAttackPlan } from "../agent/planner.js";
+import { detectStackAndEnvironment, summarizeStackDetection, type StackDetectionReport } from "../detect/stack.js";
 import { aiCommand } from "../ai/command.js";
 import { probeLiveAiAndMcp } from "../ai/live.js";
 import type { AiReport } from "../ai/types.js";
@@ -22,6 +23,7 @@ import { runIsolation } from "../isolation/run.js";
 import { summarizeIsolation, writeIsolationReportFile } from "../isolation/report.js";
 import { depsCommand } from "../deps/command.js";
 import { analyzeDnsSnapshot, summarizeDns } from "../dns/checks.js";
+import type { DnsSnapshot } from "../dns/types.js";
 import { dnsCommand } from "../dns/command.js";
 import { collectLiveDnsSnapshot } from "../dns/live.js";
 import { runEgressAudit, summarizeEgress } from "../egress/checks.js";
@@ -82,6 +84,7 @@ export interface BigModeRunResult {
   skipped: string[];
   artifacts: Record<string, string>;
   reportPath: string;
+  stackDetection: StackDetectionReport;
   conditionalAuth: ConditionalAuthResult;
   reportSummary?: {
     headline: string;
@@ -202,7 +205,6 @@ export async function runBigModeAudit(opts: AuditCommandOptions): Promise<BigMod
 
   const base = resolve(scopePath);
   const evidenceDir = `${base}.evidence`;
-  const ownerTerms = [scope.authorization.owner_name, scope.emergency_contact.name];
   const targetOrigin = new URL(targetUrl).origin;
   const targetHost = new URL(targetUrl).hostname.toLowerCase();
   const reportPath = outPath ?? `${base}.report.${format}`;
@@ -240,7 +242,7 @@ export async function runBigModeAudit(opts: AuditCommandOptions): Promise<BigMod
     await runPhase("recon", async () => {
       const ledger = createLedger(scope, { dir: evidenceDir });
       const recorder = createRecorder(guard, ledger);
-      const redactor = createRedactor({ extraTerms: ownerTerms });
+      const redactor = createRedactor();
       const result = await runRecon({ guard, recorder, redactor, target: targetUrl });
       inventory = result.inventory;
       writeInventoryFile(inventoryPath, result.inventory);
@@ -304,7 +306,7 @@ export async function runBigModeAudit(opts: AuditCommandOptions): Promise<BigMod
   // 5. Auth & session inspection
   const authPath = `${base}.auth.json`;
   await runPhase("auth", async () => {
-    await authCommand(scopePath, ["--inspect-url", targetUrl, "--out", authPath], ownerTerms, say, { scope, guard });
+    await authCommand(scopePath, ["--inspect-url", targetUrl, "--out", authPath], [], say, { scope, guard });
     if (existsSync(authPath)) {
       artifacts["auth"] = authPath;
       reportArgs.push("--auth", authPath);
@@ -312,14 +314,16 @@ export async function runBigModeAudit(opts: AuditCommandOptions): Promise<BigMod
   });
 
   // 6. DNS / TLS / mail-auth
+  let dnsSnapshot: DnsSnapshot | undefined;
   if (dnsSnapshotPath !== undefined || !skipDns) {
     const dnsPath = `${base}.dns.json`;
     await runPhase("dns", async () => {
       if (dnsSnapshotPath !== undefined) {
+        dnsSnapshot = JSON.parse(readFileSync(resolve(dnsSnapshotPath), "utf8")) as DnsSnapshot;
         await dnsCommand(scopePath, ["--snapshot", dnsSnapshotPath, "--out", dnsPath], say);
       } else {
-        const snapshot = await collectLiveDnsSnapshot({ domain: targetHost });
-        const report = analyzeDnsSnapshot(snapshot);
+        dnsSnapshot = await collectLiveDnsSnapshot({ domain: targetHost });
+        const report = analyzeDnsSnapshot(dnsSnapshot);
         writeJsonAtomic(dnsPath, report);
         say(summarizeDns(report));
       }
@@ -329,6 +333,42 @@ export async function runBigModeAudit(opts: AuditCommandOptions): Promise<BigMod
   } else {
     skipped.push("dns (--no-dns)");
   }
+
+  // 6b. Automatic environment & multi-provider stack detection (never assumes Supabase/Vercel/Postgres)
+  const packageJsonInputs = packageJsons.filter((p) => existsSync(p)).map((p) => ({ name: p, content: readFileSync(p, "utf8") }));
+  const lockfileInputs = lockfiles.filter((p) => existsSync(p)).map((p) => ({ name: p, content: readFileSync(p, "utf8") }));
+  const sourceInputs = aiSources.filter((p) => existsSync(p)).map((p) => ({ name: p, content: readFileSync(p, "utf8") }));
+  const stackDetection = detectStackAndEnvironment({
+    targetUrl,
+    ...(inventory !== undefined ? { inventory } : {}),
+    ...(dnsSnapshot !== undefined ? { dnsSnapshot } : {}),
+    ...(packageJsonInputs.length > 0 ? { packageJsons: packageJsonInputs } : {}),
+    ...(lockfileInputs.length > 0 ? { lockfiles: lockfileInputs } : {}),
+    ...(sourceInputs.length > 0 ? { sourceFiles: sourceInputs } : {}),
+  });
+  const stackPath = `${base}.stack.json`;
+  writeJsonAtomic(stackPath, stackDetection);
+  artifacts["stack"] = stackPath;
+  say(`\n=== stack-detection ===`);
+  say(summarizeStackDetection(stackDetection));
+
+  // Refresh attack plan with detected provider checks (Neon, Supabase, PlanetScale, MongoDB, Turso, etc.)
+  const adaptivePlan = buildAttackPlan({
+    targetOrigin,
+    ...(inventory !== undefined ? { inventory } : {}),
+    stack: stackDetection,
+    ...(crawl?.available
+      ? {
+          extraEndpoints: {
+            graphql: crawl.graphqlEndpoints,
+            ai: crawl.aiEndpoints,
+            mcp: crawl.mcpEndpoints,
+            storage: crawl.storageUrls,
+          },
+        }
+      : {}),
+  });
+  writeJsonAtomic(planPath, adaptivePlan);
 
   // 7. AI & MCP discovery / static analysis
   const mcpUrls = plan.actions.filter((a) => a.kind === "probe_mcp_endpoint").map((a) => a.target);
@@ -431,7 +471,7 @@ export async function runBigModeAudit(opts: AuditCommandOptions): Promise<BigMod
       if (anonKeyEnv !== undefined) stArgs.push("--anon-key-env", anonKeyEnv);
       for (const b of buckets) stArgs.push("--bucket", b);
       for (const s of sqlPaths) stArgs.push("--sql", s);
-      await storageCommand(scopePath, stArgs, ownerTerms, say, { scope, guard });
+      await storageCommand(scopePath, stArgs, [], say, { scope, guard });
       if (existsSync(storagePath)) {
         artifacts["storage"] = storagePath;
         reportArgs.push("--storage", storagePath);
@@ -447,7 +487,7 @@ export async function runBigModeAudit(opts: AuditCommandOptions): Promise<BigMod
       const intArgs = ["--out", internalsPath];
       if (catalogPath !== undefined) intArgs.push("--catalog", catalogPath);
       for (const s of sqlPaths) intArgs.push("--sql", s);
-      await internalsCommand(scopePath, intArgs, ownerTerms, say);
+      await internalsCommand(scopePath, intArgs, [], say);
       if (existsSync(internalsPath)) {
         artifacts["internals"] = internalsPath;
         reportArgs.push("--internals", internalsPath);
@@ -463,7 +503,7 @@ export async function runBigModeAudit(opts: AuditCommandOptions): Promise<BigMod
       const secArgs = ["--out", secretsPath];
       for (const b of secretsBundles) secArgs.push("--bundle", b);
       for (const r of secretsRepos) secArgs.push("--repo", r);
-      await secretsCommand(scopePath, secArgs, ownerTerms, say);
+      await secretsCommand(scopePath, secArgs, [], say);
       if (existsSync(secretsPath)) {
         artifacts["secrets"] = secretsPath;
         reportArgs.push("--secrets", secretsPath);
@@ -496,7 +536,7 @@ export async function runBigModeAudit(opts: AuditCommandOptions): Promise<BigMod
     ? (JSON.parse(readFileSync(artifacts["anon"], "utf8")) as AnonReport)
     : undefined;
   const webReport = artifacts["web"] && existsSync(artifacts["web"])
-    ? (JSON.parse(readFileSync(artifacts["web"], "utf8")) as { observations?: Array<{ path: string; headStatus: number | null; optionsStatus: number | null }> })
+    ? (JSON.parse(readFileSync(artifacts["web"], "utf8")) as { observations?: Array<{ path: string; headStatus: number | null; optionsStatus: number | null; headerNames?: string[] }> })
     : undefined;
   const assessment = detectAuthRequirement({
     targetOrigin,
@@ -551,7 +591,7 @@ export async function runBigModeAudit(opts: AuditCommandOptions): Promise<BigMod
       autoBuilt.config.roles = envRoles;
       const ledger = createLedger(scope, { dir: evidenceDir });
       const recorder = createRecorder(guard, ledger);
-      const redactor = createRedactor({ extraTerms: ownerTerms });
+      const redactor = createRedactor();
       const report = await runIsolation({
         guard,
         recorder,
@@ -584,7 +624,7 @@ export async function runBigModeAudit(opts: AuditCommandOptions): Promise<BigMod
         const config = buildTempAccountIsolationConfig(targetOrigin, assessment.protectedRoutes, roles, accounts);
         const ledger = createLedger(scope, { dir: evidenceDir });
         const recorder = createRecorder(guard, ledger);
-        const redactor = createRedactor({ extraTerms: ownerTerms });
+        const redactor = createRedactor();
         const report = await runIsolation({
           guard,
           recorder,
@@ -684,6 +724,7 @@ export async function runBigModeAudit(opts: AuditCommandOptions): Promise<BigMod
     skipped,
     artifacts,
     reportPath,
+    stackDetection,
     conditionalAuth,
     ...(reportSummary !== undefined ? { reportSummary } : {}),
   };

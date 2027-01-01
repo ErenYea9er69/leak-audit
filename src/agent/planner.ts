@@ -1,3 +1,4 @@
+import type { StackDetectionReport } from "../detect/stack.js";
 import type { Inventory } from "../recon/inventory.js";
 
 // Guard-wrapped outside-in planner loop ("attacker mindset" without letting untrusted page text
@@ -6,6 +7,10 @@ import type { Inventory } from "../recon/inventory.js";
 export type PlannedActionKind =
   | "probe_supabase_anon"
   | "probe_supabase_storage"
+  | "probe_neon_postgres"
+  | "probe_mysql_planetscale"
+  | "probe_mongodb_atlas"
+  | "probe_turso_libsql"
   | "probe_firebase_firestore"
   | "probe_firebase_storage"
   | "probe_graphql_introspection"
@@ -36,6 +41,7 @@ export interface AttackPlan {
 export interface PlannerInput {
   targetOrigin: string;
   inventory?: Pick<Inventory, "target" | "secretClassKeys" | "backends" | "routes">;
+  stack?: StackDetectionReport;
   extraEndpoints?: {
     graphql?: readonly string[];
     ai?: readonly string[];
@@ -183,6 +189,48 @@ export function buildAttackPlan(input: PlannerInput): AttackPlan {
       chainedFrom: "discovery.openapi",
       readOnly: true,
     });
+  }
+
+  if (input.stack !== undefined) {
+    for (const db of input.stack.database) {
+      if (db.id === "neon") {
+        push({
+          priority: 96,
+          kind: "probe_neon_postgres",
+          target: host,
+          reason: `Neon (PostgreSQL) detected (${db.confidence}). Prioritize SSL/TLS mode, least-privilege grants, RLS, and branch/connection-pool exposure checks.`,
+          chainedFrom: "stack.database.neon",
+          readOnly: true,
+        });
+      } else if (db.id === "planetscale" || db.id === "mysql") {
+        push({
+          priority: 92,
+          kind: "probe_mysql_planetscale",
+          target: host,
+          reason: `${db.name} detected (${db.confidence}). Prioritize exposed credential checks and parameterized query review.`,
+          chainedFrom: `stack.database.${db.id}`,
+          readOnly: true,
+        });
+      } else if (db.id === "mongodb_atlas" || db.id === "mongodb") {
+        push({
+          priority: 92,
+          kind: "probe_mongodb_atlas",
+          target: host,
+          reason: `${db.name} detected (${db.confidence}). Prioritize exposed SRV URI checks and NoSQL operator injection review.`,
+          chainedFrom: `stack.database.${db.id}`,
+          readOnly: true,
+        });
+      } else if (db.id === "turso") {
+        push({
+          priority: 92,
+          kind: "probe_turso_libsql",
+          target: host,
+          reason: `Turso (libSQL) detected (${db.confidence}). Ensure auth tokens are server-side only and properly scoped.`,
+          chainedFrom: "stack.database.turso",
+          readOnly: true,
+        });
+      }
+    }
   }
 
   push({

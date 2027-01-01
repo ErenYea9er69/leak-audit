@@ -32,16 +32,14 @@ function writeScope(dir: string, overrides: Record<string, unknown> = {}): strin
   const scope = {
     version: 1,
     authorization: {
-      owner_name: "Acme Test Owner",
-      owner_email: "owner@acme-test.example",
-      permission_ref: "SOW-TEST-2027-01",
-      granted_on: new Date(now - 86_400_000).toISOString().slice(0, 10),
+      authorized: true,
+      authorized_at: new Date(now - 86_400_000).toISOString(),
     },
     window: {
       start: new Date(now - 3_600_000).toISOString(),
       end: new Date(now + 86_400_000).toISOString(),
     },
-    environment: "staging",
+    environment: "auto",
     targets: {
       hosts: ["staging.acme-test.example"],
       api_bases: [],
@@ -50,10 +48,6 @@ function writeScope(dir: string, overrides: Record<string, unknown> = {}): strin
     allowed_actions: ["read"],
     canary_tables: [],
     limits: { max_requests: 50, max_requests_per_second: 5 },
-    emergency_contact: {
-      name: "Acme Test Owner",
-      email: "owner@acme-test.example",
-    },
     ...overrides,
   };
   const scopePath = join(dir, "scope.json");
@@ -93,12 +87,6 @@ test("auth and verification gates enforce scope, window, kill switch, actions, a
     assert.throws(() => verifyScopeAuthorization(join(dir, "missing.json")), ScopeNotFoundError);
 
     const expiredPath = writeScope(dir, {
-      authorization: {
-        owner_name: "Acme Test Owner",
-        owner_email: "owner@acme-test.example",
-        permission_ref: "SOW-TEST-2027-01",
-        granted_on: new Date(Date.now() - 11 * 86_400_000).toISOString().slice(0, 10),
-      },
       window: {
         start: new Date(Date.now() - 10 * 86_400_000).toISOString(),
         end: new Date(Date.now() - 86_400_000).toISOString(),
@@ -106,13 +94,13 @@ test("auth and verification gates enforce scope, window, kill switch, actions, a
     });
     assert.throws(() => verifyScopeAuthorization(expiredPath), WindowExpiredError);
 
-    const invalidAuthDatePath = writeScope(dir, {
-      window: {
-        start: new Date(Date.now() - 10 * 86_400_000).toISOString(),
-        end: new Date(Date.now() - 86_400_000).toISOString(),
+    const invalidAuthPath = writeScope(dir, {
+      authorization: {
+        authorized: false,
+        authorized_at: new Date().toISOString(),
       },
     });
-    assert.throws(() => verifyScopeAuthorization(invalidAuthDatePath), AuthorizationMissingError);
+    assert.throws(() => verifyScopeAuthorization(invalidAuthPath), AuthorizationMissingError);
 
     const futurePath = writeScope(dir, {
       window: {
@@ -133,7 +121,7 @@ test("auth and verification gates enforce scope, window, kill switch, actions, a
     );
 
     const verified = verifyScopeAuthorization(validPath, { targetUrl: "https://staging.acme-test.example" });
-    assert.equal(verified.summary.ownerName, "Acme Test Owner");
+    assert.equal(verified.summary.authorized, true);
     assert.equal(verified.summary.windowOpen, true);
 
     writeFileSync(join(dir, "STOP"), "stop");
@@ -239,10 +227,7 @@ test("MCP server exposes Big Mode tools over stdio (NDJSON & Content-Length) wit
         _meta: { authorization: "Bearer live-stdio-token" },
         arguments: {
           target_url: "https://staging.acme-test.example",
-          owner_name: "Acme Owner",
-          owner_email: "owner@acme-test.example",
-          permission_ref: "SOW-REAL-2027",
-          environment: "staging",
+          authorized: true,
           out_path: scopePath,
         },
       });

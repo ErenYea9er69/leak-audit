@@ -174,7 +174,7 @@ export function createGuard(scope: Scope, opts: GuardOptions = {}): Guard {
   const hostPatterns = [...scope.targets.hosts, ...projectHosts];
   const apiBases = scope.targets.api_bases.map((b) => new URL(b));
   const minIntervalMs = Math.ceil(1000 / scope.limits.max_requests_per_second);
-  const userAgent = `stranger-test/${VERSION} (authorized security audit; contact ${scope.emergency_contact.email})`;
+  const userAgent = `stranger-test/${VERSION} (authorized security audit)`;
 
   const source = scopeSource(scope);
   const killFile = opts.killFile ?? (source !== undefined ? join(dirname(source), "STOP") : undefined);

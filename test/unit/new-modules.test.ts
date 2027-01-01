@@ -112,6 +112,25 @@ test("dns analyzer detects mail-auth gaps, dangling CNAME, and TLS issues", () =
   assert.ok(codes.has("tls_expiring_soon"));
   assert.ok(codes.has("tls_weak_protocol"));
   assert.ok(codes.has("tls_untrusted"));
+
+  // Regression: TLSv1.2 and TLSv1.3 must never be flagged as weak protocols.
+  const modern = analyzeDnsSnapshot({
+    domain: "modern.example.com",
+    txt: ["v=spf1 -all"],
+    dmarc: ["v=DMARC1; p=reject"],
+    caa: ["0 issue \"letsencrypt.org\""],
+    tls: { validTo: "2027-06-01T00:00:00Z", protocol: "TLSv1.3", authorized: true },
+  }, now);
+  assert.ok(!modern.findings.some((f) => f.code === "tls_weak_protocol"));
+
+  const tls12 = analyzeDnsSnapshot({
+    domain: "modern12.example.com",
+    txt: ["v=spf1 -all"],
+    dmarc: ["v=DMARC1; p=reject"],
+    caa: ["0 issue \"letsencrypt.org\""],
+    tls: { validTo: "2027-06-01T00:00:00Z", protocol: "TLSv1.2", authorized: true },
+  }, now);
+  assert.ok(!tls12.findings.some((f) => f.code === "tls_weak_protocol"));
 });
 
 test("ai and mcp analyzer flags unauthenticated write tools, open DCR, poisoning, and raw HTML sinks", () => {
@@ -160,21 +179,18 @@ test("unified report merges web, deps, dns, ai, and egress findings", () => {
   const scope = parseScope({
     version: 1,
     authorization: {
-      owner_name: "Test Owner",
-      owner_email: "owner@example.com",
-      permission_ref: "TEST-REF-001",
-      granted_on: "2026-12-24",
+      authorized: true,
+      authorized_at: "2026-12-24T00:00:00Z",
     },
     window: {
       start: "2026-12-24T00:00:00Z",
       end: "2026-12-31T00:00:00Z",
     },
-    environment: "staging",
+    environment: "auto",
     targets: { hosts: ["example.com"], api_bases: [], supabase_projects: [] },
     allowed_actions: ["read"],
     canary_tables: [],
     limits: { max_requests: 50, max_requests_per_second: 2 },
-    emergency_contact: { name: "Test Owner", email: "owner@example.com" },
   });
   const unified = buildAuditReport({
     scope,

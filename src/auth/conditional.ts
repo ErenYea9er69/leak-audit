@@ -55,15 +55,23 @@ export interface AuthRequirementAssessment {
   protectedRoutes: string[];
   authEndpointsFound: string[];
   unauthenticatedStatuses: { unauthorized: number; forbidden: number };
+  wafChallengeDetected?: boolean;
 }
 
 export interface AuthDetectionInput {
   targetOrigin: string;
   inventory?: Inventory;
   anon?: AnonReport;
-  webObservations?: readonly { path: string; headStatus: number | null; optionsStatus: number | null }[];
+  webObservations?: readonly { path: string; headStatus: number | null; optionsStatus: number | null; headerNames?: readonly string[] }[];
   browserApiRoutes?: readonly string[];
 }
+
+const WAF_CHALLENGE_HEADERS = new Set([
+  "x-vercel-challenge-token",
+  "x-vercel-mitigated",
+  "cf-mitigated",
+  "x-amzn-waf-action",
+]);
 
 export function detectAuthRequirement(input: AuthDetectionInput): AuthRequirementAssessment {
   const origin = new URL(input.targetOrigin).origin;
@@ -72,6 +80,9 @@ export function detectAuthRequirement(input: AuthDetectionInput): AuthRequiremen
   const authEndpointsFound = new Set<string>();
   let unauthorized = 0;
   let forbidden = 0;
+  let wafChallengeDetected = false;
+  let webUnauthorized = 0;
+  let webForbidden = 0;
 
   if (input.anon !== undefined) {
     for (const proj of input.anon.projects) {
@@ -90,14 +101,25 @@ export function detectAuthRequirement(input: AuthDetectionInput): AuthRequiremen
   }
 
   for (const obs of input.webObservations ?? []) {
+    const hdrs = (obs.headerNames ?? []).map((h) => h.toLowerCase());
+    const isChallenge = hdrs.some((h) => WAF_CHALLENGE_HEADERS.has(h));
+    if (isChallenge) {
+      wafChallengeDetected = true;
+      reasons.push(`HTTP response on ${obs.path} was blocked by a hosting/WAF anti-bot challenge (not an application login wall). Do not bypass anti-bot challenges.`);
+      continue;
+    }
     if (obs.headStatus === 401 || obs.optionsStatus === 401) {
       unauthorized++;
+      webUnauthorized++;
       protectedRoutes.add(`${origin}${obs.path}`);
     } else if (obs.headStatus === 403 || obs.optionsStatus === 403) {
       forbidden++;
+      webForbidden++;
       protectedRoutes.add(`${origin}${obs.path}`);
     }
   }
+  if (webUnauthorized > 0) reasons.push(`${webUnauthorized} web route(s) returned HTTP 401 Unauthorized without login.`);
+  if (webForbidden > 0) reasons.push(`${webForbidden} web route(s) returned HTTP 403 Forbidden without login.`);
 
   const candidatePaths: string[] = [
     ...(input.inventory?.routes.pages ?? []).map((p) => `${origin}${p.path.startsWith("/") ? "" : "/"}${p.path}`),
@@ -124,6 +146,7 @@ export function detectAuthRequirement(input: AuthDetectionInput): AuthRequiremen
     protectedRoutes: [...protectedRoutes].slice(0, 50),
     authEndpointsFound: [...authEndpointsFound].slice(0, 20),
     unauthenticatedStatuses: { unauthorized, forbidden },
+    ...(wafChallengeDetected ? { wafChallengeDetected: true } : {}),
   };
 }
 

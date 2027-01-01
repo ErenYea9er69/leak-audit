@@ -23,16 +23,14 @@ function makeScopeObject(overrides: Record<string, unknown> = {}): Record<string
   return {
     version: 1,
     authorization: {
-      owner_name: "Acme Test Owner",
-      owner_email: "owner@acme-test.example",
-      permission_ref: "SOW-COND-AUTH-2027",
-      granted_on: new Date(now - 86_400_000).toISOString().slice(0, 10),
+      authorized: true,
+      authorized_at: new Date(now - 86_400_000).toISOString(),
     },
     window: {
       start: new Date(now - 3_600_000).toISOString(),
       end: new Date(now + 86_400_000).toISOString(),
     },
-    environment: "staging",
+    environment: "auto",
     targets: {
       hosts: ["staging.acme-test.example"],
       api_bases: [],
@@ -41,10 +39,6 @@ function makeScopeObject(overrides: Record<string, unknown> = {}): Record<string
     allowed_actions: ["read"],
     canary_tables: [],
     limits: { max_requests: 100, max_requests_per_second: 5 },
-    emergency_contact: {
-      name: "Acme Test Owner",
-      email: "owner@acme-test.example",
-    },
     ...overrides,
   };
 }
@@ -375,4 +369,20 @@ test("temp account lifecycle reports incomplete cleanup honestly and blocks log/
   });
   assert.equal(assessed.needsAuthentication, true);
   assert.equal(assessed.unauthenticatedStatuses.unauthorized, 1);
+
+  // Regression: hosting/WAF anti-bot challenge 403 must not be mistaken for a login wall.
+  const wafOnly = detectAuthRequirement({
+    targetOrigin: "https://any-book.vercel.app",
+    webObservations: [
+      {
+        path: "/",
+        headStatus: 403,
+        optionsStatus: 403,
+        headerNames: ["server", "x-vercel-challenge-token", "x-vercel-mitigated"],
+      },
+    ],
+  });
+  assert.equal(wafOnly.needsAuthentication, false);
+  assert.equal(wafOnly.wafChallengeDetected, true);
+  assert.match(wafOnly.reasons.join(" "), /anti-bot challenge/i);
 });

@@ -19,19 +19,21 @@ npm test
 
 ## Big Mode CLI
 
+Only two user inputs are required to start an audit: **target URL** and **explicit authorization confirmation**. Deployment environment, hosting, backend, database (Neon, Supabase, PostgreSQL, MySQL, PlanetScale, MongoDB Atlas, Turso, Firebase, etc.), authentication, storage, and external services are detected automatically from evidence.
+
 ```powershell
-# 1. Create a real owner-approved scope
-node .\dist\src\cli.js init https://staging.example.com --owner "Owner Name" --email owner@example.com --permission "SOW-2027-001" --environment staging
+# 1. Create a minimal authorized scope (only URL + explicit confirmation)
+node .\dist\src\cli.js init https://staging.example.com --confirm-authorized
 
 # 2. Verify authorization, window, budget, and STOP kill switch
 node .\dist\src\cli.js validate .\scope.json
 
-# 3. Run the unified Big Mode audit
+# 3. Run the unified Big Mode audit (auto-detects environment & stack)
 node .\dist\src\cli.js audit .\scope.json --format json --out .\audit.json
 
-# 4. Run direct Supabase backend check inside Big Mode (optional env publishable key)
+# 4. Optional: provide a validated publishable Supabase key only if Supabase is detected
 $env:SUPABASE_PUBLISHABLE_KEY = "your real publishable key"
-node .\dist\src\cli.js audit .\scope.json --supabase abcdefghijklmnopqrst --anon-key-env SUPABASE_PUBLISHABLE_KEY --guess-tables
+node .\dist\src\cli.js audit .\scope.json --anon-key-env SUPABASE_PUBLISHABLE_KEY --guess-tables
 ```
 
 ## MCP Server (stdio JSON-RPC 2.0)
@@ -43,7 +45,7 @@ $env:STRANGER_TEST_MCP_TOKEN = "your-strong-session-token"
 node .\dist\src\cli.js mcp --require-auth --scope .\scope.json
 ```
 
-All capabilities are exposed as typed MCP tools (`scope_init`, `scope_verify`, `guard_check`, `audit_big_mode`, `recon_scan`, `web_posture`, `auth_audit`, `auth_lifecycle_assess`, `temp_account_run`, `dns_tls_audit`, `ai_mcp_audit`, `egress_audit`, `anon_access_check`, `isolation_check`, `mass_assignment_check`, `storage_audit`, `internals_audit`, `secrets_scan`, `deps_supply_chain`, `attack_plan_build`, `report_build`, `fix_plan`, `retest_diff`, `sarif_export`, `evidence_verify`, `evidence_purge`, and `ai_agent_run`).
+All capabilities are exposed as typed MCP tools (`scope_init`, `scope_verify`, `guard_check`, `audit_big_mode`, `stack_detect`, `recon_scan`, `web_posture`, `auth_audit`, `auth_lifecycle_assess`, `temp_account_run`, `dns_tls_audit`, `ai_mcp_audit`, `egress_audit`, `anon_access_check`, `isolation_check`, `mass_assignment_check`, `storage_audit`, `internals_audit`, `secrets_scan`, `deps_supply_chain`, `attack_plan_build`, `report_build`, `fix_plan`, `retest_diff`, `sarif_export`, `evidence_verify`, `evidence_purge`, and `ai_agent_run`).
 
 ## ID-Free Audit with Conditional Authentication
 

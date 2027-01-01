@@ -37,9 +37,7 @@ import { webCommand, WEB_DESCRIPTION, WEB_USAGE } from "./web/command.js";
 const HELP = `stranger-test ${VERSION} (Big Mode only)
 
 Usage:
-  stranger-test init <https-url> [--supabase <ref>] [--owner <name>] [--email <email>] [--permission <ref>]
-                                 [--environment staging|production|preview] [--phone +E164] [--days N]
-                                 [--canary-table canary_name]... [--out <scope.json>]
+  stranger-test init <https-url> --confirm-authorized [--days N] [--max-requests N] [--max-rps N] [--out <scope.json>]
   stranger-test validate <scope.json>
   stranger-test check <scope.json> <METHOD> <url>
   stranger-test verify <scope.json>
@@ -65,7 +63,8 @@ ${REPORT_USAGE}
 ${FIX_USAGE}
 ${MASS_ASSIGNMENT_USAGE}
 
-init      Guide the operator through a real scope setup. Never invents owner, permission reference, or contact number.
+init      Create a minimal scope.json from just the target URL and explicit authorization confirmation.
+          Environment and infrastructure (hosting, backend, database, auth, storage) are detected automatically.
 validate  Load the scope, validate it, confirm the engagement window is open and STOP kill switch is clear.
 check     Ask the guard whether a request would be allowed. Offline: nothing is sent.
 verify    Check the evidence ledger kept next to the scope file: hash chain, capture files, purge records, and budget.
@@ -244,28 +243,22 @@ async function run(argv: string[]): Promise<number> {
     } catch {
       throw new UsageError(`init needs a valid https URL, got: ${scopePath}`);
     }
-    let supabaseRef: string | undefined;
-    let ownerName: string | undefined;
-    let ownerEmail: string | undefined;
-    let permissionRef: string | undefined;
-    let environment: "production" | "staging" | "preview" | undefined;
-    let phone: string | undefined;
+    let confirmed = false;
     let days = 7;
+    let maxRequests = 200;
+    let maxRps = 2;
     let outFile = resolve("scope.json");
     const canaryTables: string[] = [];
     for (let i = 0; i < rest.length; i++) {
       const f = rest[i]!;
-      if (f === "--supabase") supabaseRef = rest[++i];
-      else if (f === "--owner") ownerName = rest[++i];
-      else if (f === "--email") ownerEmail = rest[++i];
-      else if (f === "--permission") permissionRef = rest[++i];
-      else if (f === "--environment") {
-        const v = rest[++i];
-        if (v !== "production" && v !== "staging" && v !== "preview") throw new UsageError("--environment must be production, staging or preview");
-        environment = v;
-      } else if (f === "--phone") phone = rest[++i];
+      if (f === "--confirm-authorized") confirmed = true;
       else if (f === "--days") days = intFlag(f, rest[++i], 1, 30);
-      else if (f === "--canary-table") {
+      else if (f === "--max-requests") maxRequests = intFlag(f, rest[++i], 1, 2000);
+      else if (f === "--max-rps") {
+        const v = Number(rest[++i]);
+        if (!Number.isFinite(v) || v <= 0 || v > 5) throw new UsageError("--max-rps needs a number from 0.1 to 5");
+        maxRps = v;
+      } else if (f === "--canary-table") {
         const v = rest[++i];
         if (v === undefined || !/^canary_[a-z0-9_]{1,56}$/.test(v)) throw new UsageError("--canary-table must be named canary_<something>");
         canaryTables.push(v);
@@ -275,40 +268,19 @@ async function run(argv: string[]): Promise<number> {
         outFile = resolve(v);
       } else throw new UsageError(`unknown option for init: ${f}`);
     }
-    if (supabaseRef !== undefined && !/^[a-z]{20}$/.test(supabaseRef)) throw new UsageError("--supabase must be a 20-letter lowercase project ref");
-    if (urlSupabaseRef !== undefined && supabaseRef !== undefined && urlSupabaseRef !== supabaseRef) throw new UsageError("--supabase does not match the Supabase project URL");
-    supabaseRef ??= urlSupabaseRef;
 
-    if (ownerName === undefined || ownerEmail === undefined || permissionRef === undefined || environment === undefined || (canaryTables.length > 0 && phone === undefined)) {
+    if (!confirmed) {
       if (!process.stdin.isTTY || !process.stdout.isTTY) {
-        throw new UsageError("init needs --owner, --email, --permission and --environment. Add --phone when using --canary-table.");
+        throw new UsageError("init requires explicit authorization confirmation: pass --confirm-authorized");
       }
       const rl = createInterface({ input: process.stdin, output: process.stdout });
       try {
-        const ask = async (label: string, current: string | undefined): Promise<string> => {
-          if (current !== undefined && current.trim() !== "") return current.trim();
-          const value = (await rl.question(`${label}: `)).trim();
-          if (value === "") throw new UsageError(`${label} is required; no scope file was written`);
-          return value;
-        };
-        ownerName = await ask("Owner name", ownerName);
-        ownerEmail = await ask("Owner email", ownerEmail);
-        permissionRef = await ask("Authorization reference (ticket, contract or written approval)", permissionRef);
-        if (environment === undefined) {
-          const e = (await rl.question("Environment (production/staging/preview): ")).trim();
-          if (e !== "production" && e !== "staging" && e !== "preview") throw new UsageError("environment must be production, staging or preview; no scope file was written");
-          environment = e;
-        }
-        if (canaryTables.length > 0) phone = await ask("Emergency phone in E.164 format", phone);
+        const ans = (await rl.question(`Do you own or have explicit authorization to audit https://${targetHost}? (yes/no): `)).trim().toLowerCase();
+        if (ans !== "yes" && ans !== "y") throw new UsageError("authorization not confirmed; no scope file was written");
+        confirmed = true;
       } finally {
         rl.close();
       }
-    }
-    if (ownerName === undefined || ownerEmail === undefined || permissionRef === undefined || environment === undefined) {
-      throw new UsageError("init is missing required owner or authorization details");
-    }
-    if (canaryTables.length > 0 && phone === undefined) {
-      throw new UsageError("--canary-table requires --phone with a real E.164 emergency number");
     }
 
     const nowMs = Date.now();
@@ -316,35 +288,32 @@ async function run(argv: string[]): Promise<number> {
     const draft = {
       version: 1,
       authorization: {
-        owner_name: ownerName,
-        owner_email: ownerEmail,
-        permission_ref: permissionRef,
-        granted_on: windowStart.toISOString().slice(0, 10),
+        authorized: true,
+        authorized_at: windowStart.toISOString(),
       },
       window: {
         start: windowStart.toISOString(),
         end: new Date(nowMs + days * 86_400_000).toISOString(),
       },
-      environment,
+      environment: "auto",
       targets: {
         hosts: urlSupabaseRef === undefined ? [targetHost] : [],
         api_bases: [],
-        supabase_projects: supabaseRef !== undefined ? [supabaseRef] : [],
+        supabase_projects: urlSupabaseRef !== undefined ? [urlSupabaseRef] : [],
       },
       allowed_actions: canaryTables.length > 0 ? ["read", "canary_write"] : ["read"],
       canary_tables: canaryTables,
-      limits: { max_requests: 200, max_requests_per_second: 2 },
-      emergency_contact: { name: ownerName, email: ownerEmail, ...(phone !== undefined ? { phone } : {}) },
+      limits: { max_requests: maxRequests, max_requests_per_second: maxRps },
     };
     parseScope(draft);
     writeFileSync(outFile, `${JSON.stringify(draft, null, 2)}\n`, { flag: "wx", mode: 0o600 });
     loadScope(outFile);
     out(`created ${outFile}`);
-    out("authorization and owner details came from the operator; review the generated targets and request limits before running.");
+    out("environment and infrastructure will be detected automatically during the audit.");
     out("next (Big Mode):");
     out(`  stranger-test validate ${outFile}`);
     out(`  stranger-test audit ${outFile}`);
-    out(`  stranger-test agent ${outFile} --goal "Run a full Big Mode security audit and summarize findings"`);
+    out(`  stranger-test agent ${outFile} --goal "Run an ID-free Big Mode security audit, detect stack, and summarize findings"`);
     out(`  stranger-test mcp --scope ${outFile}`);
     return ExitCode.OK;
   }
@@ -366,12 +335,12 @@ async function run(argv: string[]): Promise<number> {
 
   // Offline analyzers (still require a real scope file).
   if (cmd === "internals") {
-    const scope = loadScope(scopePath);
-    return internalsCommand(scopePath, rest, [scope.authorization.owner_name, scope.emergency_contact.name]);
+    loadScope(scopePath);
+    return internalsCommand(scopePath, rest, []);
   }
   if (cmd === "secrets") {
-    const scope = loadScope(scopePath);
-    return secretsCommand(scopePath, rest, [scope.authorization.owner_name, scope.emergency_contact.name]);
+    loadScope(scopePath);
+    return secretsCommand(scopePath, rest, []);
   }
   if (cmd === "deps") {
     loadScope(scopePath);
@@ -408,9 +377,9 @@ async function run(argv: string[]): Promise<number> {
     if (wantsLive) {
       assertWindowOpen(scope, Date.now());
       const guard = createGuard(scope, { killFile: join(dirname(scopePath), "STOP") });
-      return storageCommand(scopePath, rest, [scope.authorization.owner_name, scope.emergency_contact.name], out, { scope, guard });
+      return storageCommand(scopePath, rest, [], out, { scope, guard });
     }
-    return storageCommand(scopePath, rest, [scope.authorization.owner_name, scope.emergency_contact.name]);
+    return storageCommand(scopePath, rest, []);
   }
 
   if (cmd === "auth") {
@@ -419,9 +388,9 @@ async function run(argv: string[]): Promise<number> {
     if (wantsLive) {
       assertWindowOpen(scope, Date.now());
       const guard = createGuard(scope, { killFile: join(dirname(scopePath), "STOP") });
-      return authCommand(scopePath, rest, [scope.authorization.owner_name, scope.emergency_contact.name], out, { scope, guard });
+      return authCommand(scopePath, rest, [], out, { scope, guard });
     }
-    return authCommand(scopePath, rest, [scope.authorization.owner_name, scope.emergency_contact.name]);
+    return authCommand(scopePath, rest, []);
   }
 
   if (cmd === "agent") {
@@ -483,8 +452,7 @@ async function run(argv: string[]): Promise<number> {
     const a = scope.authorization;
     const t = scope.targets;
     out("scope OK (Big Mode)");
-    out(`  owner        ${a.owner_name} <${a.owner_email}>`);
-    out(`  permission   ${a.permission_ref} (granted ${a.granted_on})`);
+    out(`  authorized   ${a.authorized ? "yes" : "no"} (${a.authorized_at})`);
     out(`  window       ${scope.window.start} to ${scope.window.end} (open)`);
     out(`  environment  ${scope.environment}`);
     out(`  hosts        ${list(t.hosts)}`);
@@ -493,8 +461,6 @@ async function run(argv: string[]): Promise<number> {
     out(`  actions      ${list(scope.allowed_actions)}`);
     out(`  canary       ${list(scope.canary_tables)}`);
     out(`  budget       ${scope.limits.max_requests} requests, ${scope.limits.max_requests_per_second}/s`);
-    const c = scope.emergency_contact;
-    out(`  emergency    ${c.name} <${c.email}> ${c.phone ?? "(phone not supplied)"}`);
     return ExitCode.OK;
   }
 
@@ -559,7 +525,7 @@ async function reconCommand(scope: Scope, scopePath: string, guard: ReturnType<t
   }
   const ledger = createLedger(scope, { dir: evidenceDir(scopePath) });
   const recorder = createRecorder(guard, ledger);
-  const redactor = createRedactor({ extraTerms: [scope.authorization.owner_name, scope.emergency_contact.name] });
+  const redactor = createRedactor();
   let code: number = ExitCode.OK;
   let result;
   try {
