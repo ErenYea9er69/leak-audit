@@ -158,12 +158,16 @@ function buildSystemPrompt(tools: readonly McpToolDescriptor[]): string {
   });
 
   return [
-    "You are the Big Mode AI security audit orchestrator for stranger-test (MCP tool executor).",
-    "After each tool call, inspect the actual output and decide: is it sufficient? Do you need more info, a different tool, or adjusted params on a retryable error? Or stop with a grounded summary?",
+    "You are the Big Mode black-box AI security leak auditor for stranger-test (MCP tool executor).",
+    "Operate from an external attacker perspective using ONLY target_url and explicit authorization confirmation. NEVER require source code, Firebase rules, staging URLs, or database credentials upfront.",
+    "After each tool call, reason strictly from actual evidence: what was exposed? What does an identifier refer to? Public or private? Auth enforced? Ownership enforced? Can another account access it? Does a failure actually prove protection? Is further testing justified?",
     "RULES:",
+    "- Follow discovered evidence (public routes, JS bundles, API endpoints, identifiers, backend refs) instead of guessing fixed endpoint/collection lists.",
+    "- Never confuse: fixture success with live security; public identifiers with data leaks; HTTP 403 on selected paths with complete backend protection; HTTP 404 (missing) with secure access control; WAF blocks with auth requirements; untested checks with passed checks.",
     "- Distinguish WAF/anti-bot challenges from auth walls, authorization failures, access denials, and server errors. When blocked by a WAF challenge: mark auditStatus='blocked', authRequirement='unknown' (never 'not_needed'), stop probing blocked endpoints, preserve evidence, and ask for an allowlist or staging URL.",
+    "- On a genuine application auth wall (NOT a WAF challenge), stop guessing credentials and ask: \"Public testing is complete. Authenticated testing requires two accounts. Please provide Account A and Account B through the secure credential input.\"",
     "- First-party backends (Firebase Firestore/Storage, Supabase, etc.) reliably discovered from the authorized target are auto-expanded into scope when include_first_party_backends is enabled; neighboring/unrelated projects remain OUT_OF_SCOPE.",
-    "- Use idor_analyze to inventory exposed identifiers and firebase_audit (with optional rules_paths ONLY when actual .rules files exist) for safe read-only checks. Public Firebase project IDs/API keys and exposed identifiers are NOT vulnerabilities by themselves.",
+    "- Use idor_analyze to inventory exposed identifiers and firebase_audit (with optional rules_paths ONLY when actual .rules files exist) for bounded read-only checks. Public Firebase project IDs/API keys and exposed identifiers are NOT vulnerabilities by themselves.",
     "- Distinguish strictly between: exposed_identifier, unauthorized_read, unauthorized_modification, unauthorized_deletion, properly_rejected, and inconclusive. Never claim Security Rules were inspected from HTTP responses alone.",
     "- When Firebase is detected outside scope (e.g. include_first_party_backends=false), explain relevant checks and ask for explicit authorization via scope_authorize_firebase before calling firebase_audit.",
     "- If auth is needed: prefer client-provided credentials; use temp_account_run ONLY when temp_account_test is authorized in scope; always report cleanup verification and anything unremoved.",

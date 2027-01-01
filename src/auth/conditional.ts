@@ -294,7 +294,7 @@ export function detectAuthRequirement(input: AuthDetectionInput): AuthRequiremen
   }
 
   if (hasConfirmedAuthNeed) {
-    nextSteps.push("Provide existing test credentials securely (--isolation or USER_A_TOKEN/USER_B_TOKEN env vars) for comparative authorization testing.");
+    nextSteps.push("Public testing is complete. Authenticated testing requires two accounts. Please provide Account A and Account B through the secure credential input.");
     nextSteps.push("Or explicitly authorize temporary test account creation (temp_account_test) in scope.json if registration is supported.");
     return {
       auditStatus: wafChallengeDetected ? "blocked" : "auth_required",

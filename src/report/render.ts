@@ -37,6 +37,8 @@ export function renderMarkdown(r: AuditReport): string {
   lines.push(`- **Failed checks (${r.checkBreakdown.failedChecks.length}):** ${r.checkBreakdown.failedChecks.length > 0 ? r.checkBreakdown.failedChecks.join(", ") : "none"}`);
   lines.push(`- **Blocked checks (${r.checkBreakdown.blockedChecks.length}):** ${r.checkBreakdown.blockedChecks.length > 0 ? r.checkBreakdown.blockedChecks.join(", ") : "none"}`);
   lines.push(`- **Checks not performed (${r.checkBreakdown.notPerformedChecks.length}):** ${r.checkBreakdown.notPerformedChecks.length > 0 ? r.checkBreakdown.notPerformedChecks.join(", ") : "none"}`);
+  lines.push(``);
+  lines.push(`> **Black-Box Coverage Caveat:** HTTP 403 on selected paths does not prove complete backend protection; HTTP 404 (missing resource) does not prove secure access control; exposed public identifiers are not vulnerabilities by themselves; WAF blocks are not authentication requirements; untested checks are not passed checks.`);
   if (r.nextSteps.length > 0) {
     lines.push(``);
     lines.push(`## Next Steps`);
@@ -159,6 +161,7 @@ pre { background: #f4f4f4; padding: .75rem; border-radius: 4px; overflow-x: auto
 <li><strong>Blocked (${r.checkBreakdown.blockedChecks.length}):</strong> ${escHtml(r.checkBreakdown.blockedChecks.join(", ") || "none")}</li>
 <li><strong>Not Performed (${r.checkBreakdown.notPerformedChecks.length}):</strong> ${escHtml(r.checkBreakdown.notPerformedChecks.join(", ") || "none")}</li>
 </ul>
+<p><em>Black-Box Coverage Caveat:</em> HTTP 403 on selected paths does not prove complete backend protection; HTTP 404 (missing resource) does not prove secure access control; exposed public identifiers are not vulnerabilities by themselves; WAF blocks are not authentication requirements; untested checks are not passed checks.</p>
 ${r.nextSteps.length > 0 ? `<h2>Next Steps</h2><ul>${r.nextSteps.map((s) => `<li>${escHtml(s)}</li>`).join("\n")}</ul>` : ""}
 <h2>Findings (${r.counts.total})</h2>
 <table>

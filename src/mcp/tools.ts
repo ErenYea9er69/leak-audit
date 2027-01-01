@@ -944,6 +944,7 @@ export function buildBigModeTools(): McpToolDefinition[] {
         project_id: z.string().regex(/^[a-z0-9][a-z0-9-]{4,30}$/, "Firebase project ID").optional(),
         storage_bucket: z.string().min(3).max(120).optional(),
         collections: z.array(z.string().regex(/^[A-Za-z0-9_-]{1,64}$/)).max(15).default([]),
+        guess_collections: z.boolean().default(false).describe("Opt-in speculative default collection guessing (black-box default is false: probe only discovered evidence)"),
         rules_paths: z.array(z.string().min(1)).max(10).default([]),
         inventory_path: z.string().min(1).optional(),
         max_requests: z.number().int().min(1).max(25).default(12),
@@ -967,7 +968,10 @@ export function buildBigModeTools(): McpToolDefinition[] {
           .map((r) => r.name) ?? [];
         const collections = args.collections.length > 0
           ? args.collections
-          : [...new Set([...discoveredCollections, ...DEFAULT_FIRESTORE_COLLECTIONS])].slice(0, 15);
+          : [...new Set([
+              ...discoveredCollections,
+              ...(args.guess_collections ? DEFAULT_FIRESTORE_COLLECTIONS : []),
+            ])].slice(0, 15);
         const rulesFiles = args.rules_paths.map((p) => {
           const full = resolve(p);
           const content = readFileSync(full, "utf8");
@@ -987,6 +991,7 @@ export function buildBigModeTools(): McpToolDefinition[] {
           projectId,
           ...(storageBucket !== undefined ? { storageBucket } : {}),
           collections,
+          allowDefaultGuesses: args.guess_collections,
           ...(rulesFiles.length > 0 ? { rulesFiles } : {}),
           maxRequests: args.max_requests,
         });

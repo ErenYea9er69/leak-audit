@@ -81,6 +81,7 @@ export interface FirebaseAuditOptions {
   projectId: string;
   storageBucket?: string;
   collections?: readonly string[];
+  allowDefaultGuesses?: boolean;
   rulesFiles?: readonly FirebaseRulesFile[];
   maxRequests?: number;
   now?: () => number;
@@ -128,6 +129,19 @@ export function analyzeFirebaseRulesSource(files: readonly FirebaseRulesFile[]):
         title: `Wildcard ${kind === "storage" ? "Storage" : "Firestore"} rule grants access to ANY authenticated user without ownership check`,
         detail: `Rule file ${file.name} checks only \`request.auth != null\` on a wildcard path, allowing cross-user read/write (IDOR).`,
         remediation: "Scope rules to specific collections/paths and enforce owner/tenant equality (`request.auth.uid == userId` or `resource.data.ownerId`).",
+      });
+    } else if (/allow\s+(?:write|update|delete|read\s*,\s*write)\s*:\s*if\s+request\.auth\s*!=\s*null\s*;/i.test(text)) {
+      findings.push({
+        id: `firebase.rules.${++seq}`,
+        backend: "firebase",
+        code: "firebase_rules_collection_auth_only",
+        severity: "high",
+        grade: "TRACED",
+        cwe: "CWE-639",
+        object: file.name,
+        title: `${kind === "storage" ? "Storage" : "Firestore"} rule permits write/update/delete for any authenticated user without ownership predicate`,
+        detail: `Rule file ${file.name} contains a write/update/delete rule conditioned only on \`request.auth != null\`.`,
+        remediation: "Enforce ownership (`resource.data.userId == request.auth.uid`) and restrict immutable fields (`role`, `ownerId`) with `diff().affectedKeys()`.",
       });
     }
   }
@@ -222,12 +236,18 @@ export async function runFirebaseAudit(opts: FirebaseAuditOptions): Promise<Fire
   const now = opts.now ?? Date.now;
   const maxRequests = Math.min(Math.max(opts.maxRequests ?? 12, 1), 25);
   const fetcher = createFetcher({ guard: opts.guard, recorder: opts.recorder, maxRequests });
-  const collections = (opts.collections && opts.collections.length > 0 ? opts.collections : DEFAULT_FIRESTORE_COLLECTIONS)
+  const explicitCollections = (opts.collections ?? [])
     .map((c) => c.trim())
-    .filter((c) => /^[A-Za-z0-9_-]{1,64}$/.test(c))
-    .slice(0, 15);
+    .filter((c) => /^[A-Za-z0-9_-]{1,64}$/.test(c));
+  const collections = (
+    explicitCollections.length > 0
+      ? explicitCollections
+      : opts.allowDefaultGuesses === true
+        ? DEFAULT_FIRESTORE_COLLECTIONS
+        : []
+  ).slice(0, 15);
 
-  const storageBucket = opts.storageBucket?.trim() || `${projectId}.firebasestorage.app`;
+  const storageBucket = opts.storageBucket?.trim() || (opts.allowDefaultGuesses === true ? `${projectId}.firebasestorage.app` : undefined);
   const checked: FirebaseCheckResult[] = [];
   const findings: AdapterFinding[] = [];
   const skipped: string[] = [];
@@ -236,8 +256,12 @@ export async function runFirebaseAudit(opts: FirebaseAuditOptions): Promise<Fire
     "No Firestore writes, deletes, or bulk dumps were performed against live project data.",
     "No Firebase Auth endpoints (identitytoolkit/securetoken) were contacted.",
     "A publicly visible Firebase project ID or browser API key was not scored as a vulnerability by itself.",
-    "Authenticated cross-user Firestore data isolation requires test accounts or Firebase ID tokens.",
+    "HTTP 403 on selected paths does NOT prove complete backend protection; HTTP 404 (missing resource) does NOT prove secure access control.",
+    "Authenticated cross-user Firestore data isolation requires two accounts or Firebase ID tokens.",
   ];
+  if (collections.length === 0) {
+    notTested.push("No Firestore collection names were discovered in public bundles/routes; skipped speculative collection guessing.");
+  }
 
   if (rulesInspected) {
     const ruleFindings = analyzeFirebaseRulesSource(opts.rulesFiles!);
@@ -290,7 +314,9 @@ export async function runFirebaseAudit(opts: FirebaseAuditOptions): Promise<Fire
       }
     }
 
-    if (fetcher.remaining() > 0) {
+    if (storageBucket === undefined) {
+      notTested.push("No Firebase Storage bucket name was discovered in public evidence; skipped speculative bucket guessing.");
+    } else if (fetcher.remaining() > 0) {
       const storageProbe = buildFirebaseStorageProbe(storageBucket);
       const cid = `firebase.st.${++seq}`;
       const res = await fetcher.request(storageProbe.url, cid, { method: "GET", headers: { accept: "application/json" } });
@@ -328,7 +354,7 @@ export async function runFirebaseAudit(opts: FirebaseAuditOptions): Promise<Fire
     tool: `stranger-test ${VERSION}`,
     generatedAt: new Date(now()).toISOString(),
     projectId,
-    storageBucket,
+    ...(storageBucket !== undefined ? { storageBucket } : {}),
     authorized: true,
     rulesInspected,
     requests: { attempted: fetcher.spent, cap: fetcher.cap },
@@ -336,7 +362,7 @@ export async function runFirebaseAudit(opts: FirebaseAuditOptions): Promise<Fire
     findings,
     skipped,
     notTested,
-    note: "Safe read-only Firebase Security Rules check complete. Public project IDs and browser API keys are not counted as vulnerabilities by themselves.",
+    note: "Black-box read-only Firebase check complete. Public project IDs and browser API keys are not vulnerabilities by themselves; HTTP 403 on selected paths does not prove full backend protection, and HTTP 404 does not prove secure access control.",
   };
 }
 

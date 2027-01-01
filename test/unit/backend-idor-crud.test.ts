@@ -336,7 +336,7 @@ test("Big Mode auto-expands first-party Firebase scope and exposes idor_analyze 
       }
       if (u.hostname === "shop.example" && u.pathname === "/app.js") {
         return new Response(
-          `const cfg = { projectId: "shop-auto-1", storageBucket: "shop-auto-1.firebasestorage.app", apiKey: "AIzaSyDummyPublicBrowserKey1234567890" }; fetch("/api/orders/101");`,
+          `const cfg = { projectId: "shop-auto-1", storageBucket: "shop-auto-1.firebasestorage.app", apiKey: "AIzaSyDummyPublicBrowserKey1234567890" }; collection(db, "orders"); fetch("/api/orders/101");`,
           { status: 200, headers: { "content-type": "application/javascript" } },
         );
       }
@@ -366,7 +366,9 @@ test("Big Mode auto-expands first-party Firebase scope and exposes idor_analyze 
     assert.ok((result.firstPartyAdded?.length ?? 0) >= 1);
     assert.ok(result.firstPartyAdded!.some((a) => a.kind === "firebase_project" && a.id === "shop-auto-1"));
     assert.equal(result.firebaseAssessment.requiresPermission, false);
-    assert.ok(firebaseCalls.some((p) => p.includes("/projects/shop-auto-1/")));
+    assert.ok(firebaseCalls.some((p) => p.includes("/projects/shop-auto-1/") && p.endsWith("/documents/orders")));
+    assert.equal(firebaseCalls.some((p) => p.endsWith("/documents/users")), false);
+    assert.ok(firebaseCalls.some((p) => p.includes("shop-auto-1.firebasestorage.app")));
     assert.ok(result.artifacts["idor"] !== undefined);
 
     const engine = createBigModeMcpEngine({ defaultScopePath: scopePath, guardOptions });
@@ -376,6 +378,155 @@ test("Big Mode auto-expands first-party Firebase scope and exposes idor_analyze 
     });
     assert.equal(idorRes.isError, false);
     assert.ok(Number((idorRes.structuredContent?.["report"] as { totalIdentifiers: number }).totalIdentifiers) >= 1);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("reverse B->A IDOR, forged-owner creation, failed auth, expired sessions, and collection-level auth-only rules", async () => {
+  const records = new Map<string, { owner: string; data: Record<string, unknown> }>();
+  let nextId = 1;
+
+  // Secured backend supporting reverse B->A, rejecting forged ownerId/userId, and enforcing expired token 401.
+  const transport: typeof fetch = async (rawUrl, init) => {
+    const u = new URL(String(rawUrl));
+    const method = (init?.method ?? "GET").toUpperCase();
+    const auth = new Headers(init?.headers).get("authorization") ?? "";
+    if (auth.includes("expired") || auth.includes("invalid")) {
+      return new Response(JSON.stringify({ error: "token_expired" }), { status: 401 });
+    }
+    const actor = auth.includes("tok-a") ? "user-a" : auth.includes("tok-b") ? "user-b" : "";
+    if (!actor) return new Response("unauth", { status: 401 });
+
+    if (u.pathname === "/api/items" && method === "POST") {
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      if ((body["ownerId"] && body["ownerId"] !== actor) || (body["userId"] && body["userId"] !== actor)) {
+        return new Response(JSON.stringify({ error: "forbidden_owner_override" }), { status: 403 });
+      }
+      const id = `rev-${nextId++}`;
+      records.set(id, { owner: actor, data: body });
+      return new Response(JSON.stringify({ id }), { status: 201, headers: { "content-type": "application/json" } });
+    }
+    if (u.pathname === "/storage/user-a/doc.pdf" && method === "GET") {
+      return actor === "user-a" ? new Response("ok", { status: 200 }) : new Response("forbidden", { status: 403 });
+    }
+    if (u.pathname === "/storage/user-b/doc.pdf" && method === "GET") {
+      return actor === "user-b" ? new Response("ok", { status: 200 }) : new Response("forbidden", { status: 403 });
+    }
+    const m = /^\/api\/items\/([^/]+)$/.exec(u.pathname);
+    if (m) {
+      const rec = records.get(m[1]!);
+      if (!rec) return new Response("not found", { status: 404 });
+      if (rec.owner !== actor) return new Response("forbidden", { status: 403 });
+      if (method === "DELETE") {
+        records.delete(m[1]!);
+        return new Response(null, { status: 204 });
+      }
+      return new Response(JSON.stringify(rec.data), { status: 200 });
+    }
+    return new Response("not found", { status: 404 });
+  };
+
+  const fullReport = await runSyntheticCrudIsolation({
+    accountAToken: "tok-a",
+    accountBToken: "tok-b",
+    accountAId: "user-a",
+    accountBId: "user-b",
+    createUrl: "https://fixture.example/api/items",
+    itemUrlTemplate: "https://fixture.example/api/items/{id}",
+    accountAStorageUrl: "https://fixture.example/storage/user-a/doc.pdf",
+    accountBStorageUrl: "https://fixture.example/storage/user-b/doc.pdf",
+    includeReverse: true,
+    transport,
+  });
+  assert.equal(fullReport.summary.unauthorizedReads, 0);
+  assert.equal(fullReport.summary.unauthorizedModifications, 0);
+  assert.equal(fullReport.summary.unauthorizedDeletions, 0);
+  assert.equal(fullReport.summary.properlyRejected, 10);
+  assert.equal(fullReport.cleanupVerified, true);
+  assert.equal(records.size, 0);
+
+  // Failed authentication / expired token creates 0 records and reports clean zero-residual state.
+  const expiredReport = await runSyntheticCrudIsolation({
+    accountAToken: "expired-token-a",
+    accountBToken: "invalid-token-b",
+    accountAId: "user-a",
+    accountBId: "user-b",
+    createUrl: "https://fixture.example/api/items",
+    itemUrlTemplate: "https://fixture.example/api/items/{id}",
+    includeReverse: true,
+    transport,
+  });
+  assert.equal(expiredReport.syntheticRecordsCreated.length, 0);
+  assert.equal(expiredReport.summary.unauthorizedReads, 0);
+  assert.equal(expiredReport.summary.unauthorizedModifications, 0);
+  assert.equal(expiredReport.summary.unauthorizedDeletions, 0);
+  assert.equal(expiredReport.cleanupVerified, true);
+
+  // Non-wildcard collection-level write rule without ownership check.
+  const colRuleFindings = analyzeFirebaseRulesSource([
+    { name: "firestore.rules", content: "rules_version = '2'; service cloud.firestore { match /databases/{db}/documents { match /books/{bookId} { allow read, write: if request.auth != null; } } }" },
+  ]);
+  assert.ok(colRuleFindings.some((f) => f.code === "firebase_rules_collection_auth_only" && f.severity === "high"));
+});
+
+test("black-box Firebase audit never guesses collections by default and auth wall emits exact two-account prompt", async () => {
+  const dir = makeTempDir();
+  try {
+    const scopePath = join(dir, "scope.json");
+    const scope = parseScope({
+      ...buildSimpleScopeDraft({ targetUrl: "https://app.example/", authorized: true }),
+      targets: {
+        hosts: ["app.example"],
+        api_bases: [],
+        supabase_projects: [],
+        firebase_projects: ["bb-app-12345"],
+        firebase_buckets: ["bb-app-12345.firebasestorage.app"],
+      },
+    });
+    writeFileSync(scopePath, `${JSON.stringify(scope, null, 2)}\n`);
+
+    const requestedUrls: string[] = [];
+    const guard = createGuard(scope, {
+      transport: async (rawUrl) => {
+        requestedUrls.push(String(rawUrl));
+        return new Response(JSON.stringify({ error: { message: "Not found" } }), { status: 404 });
+      },
+      resolveHost: async () => ["142.250.185.74"],
+    });
+    const ledger = createLedger(scope, { dir: `${scopePath}.evidence` });
+
+    // Default black-box mode: NO speculative collection guesses, only discovered bucket checked.
+    const bbReport = await runFirebaseAudit({
+      scope,
+      guard,
+      recorder: createRecorder(guard, ledger),
+      redactor: createRedactor(),
+      projectId: "bb-app-12345",
+      storageBucket: "bb-app-12345.firebasestorage.app",
+    });
+    assert.equal(requestedUrls.some((u) => u.includes("firestore.googleapis.com")), false);
+    assert.equal(requestedUrls.filter((u) => u.includes("firebasestorage.googleapis.com")).length, 1);
+    assert.ok(bbReport.notTested.some((n) => /skipped speculative collection guessing/i.test(n)));
+    assert.ok(bbReport.notTested.some((n) => /HTTP 403 on selected paths does NOT prove complete backend protection/i.test(n)));
+    assert.ok(bbReport.notTested.some((n) => /HTTP 404.*does NOT prove secure access control/i.test(n)));
+
+    // Genuine app auth wall emits exact two-account request message.
+    const { detectAuthRequirement } = await import("../../src/auth/conditional.js");
+    const wall = detectAuthRequirement({
+      targetOrigin: "https://app.example",
+      webObservations: [{ path: "/api/profile", headStatus: 401, optionsStatus: 401 }],
+    });
+    assert.equal(wall.authRequirement, "required");
+    assert.ok(wall.nextSteps.includes("Public testing is complete. Authenticated testing requires two accounts. Please provide Account A and Account B through the secure credential input."));
+
+    // WAF challenge must NOT ask for Account A / Account B.
+    const waf = detectAuthRequirement({
+      targetOrigin: "https://app.example",
+      webObservations: [{ path: "/", headStatus: 403, optionsStatus: null, headerNames: ["x-vercel-challenge-token"] }],
+    });
+    assert.equal(waf.authRequirement, "unknown");
+    assert.equal(waf.nextSteps.some((s) => /Account A and Account B/i.test(s)), false);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

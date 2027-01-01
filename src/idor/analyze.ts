@@ -229,7 +229,13 @@ export type CrudProbeOutcome =
   | "inconclusive";
 
 export interface CrudCheckResult {
-  operation: "cross_account_read" | "cross_account_modify" | "cross_account_delete" | "ownership_mass_assignment" | "storage_cross_account_read";
+  operation:
+    | "cross_account_read"
+    | "cross_account_modify"
+    | "cross_account_delete"
+    | "ownership_mass_assignment"
+    | "cross_account_create_forged_owner"
+    | "storage_cross_account_read";
   actor: "account_a" | "account_b";
   targetOwner: "account_a" | "account_b";
   targetUrl: string;
@@ -250,7 +256,11 @@ export interface SyntheticCrudTestOptions {
   itemUrlTemplate: string;
   /** Optional private storage object URL owned by Account A that Account B must not read. */
   accountAStorageUrl?: string;
-  /** Optional fields to attempt cross-account mass assignment against Account B's synthetic record. */
+  /** Optional private storage object URL owned by Account B that Account A must not read. */
+  accountBStorageUrl?: string;
+  /** Run reverse-direction Account B -> Account A CRUD checks in addition to A -> B. */
+  includeReverse?: boolean;
+  /** Optional fields to attempt cross-account mass assignment against the other account's synthetic record. */
   massAssignFields?: Record<string, unknown>;
   transport: typeof fetch;
 }
@@ -392,6 +402,97 @@ export async function runSyntheticCrudIsolation(opts: SyntheticCrudTestOptions):
         vulnerable: stVuln,
         detail: stVuln ? "Account B retrieved Account A's private storage file." : `Cross-account storage read returned HTTP ${stRes.status}.`,
       });
+    }
+
+    if (opts.accountBStorageUrl) {
+      const stRes = await send(opts.accountBStorageUrl, { method: "GET", headers: { authorization: `Bearer ${opts.accountAToken}` } });
+      const stVuln = stRes.status >= 200 && stRes.status < 300;
+      results.push({
+        operation: "storage_cross_account_read",
+        actor: "account_a",
+        targetOwner: "account_b",
+        targetUrl: opts.accountBStorageUrl,
+        httpStatus: stRes.status,
+        outcome: stVuln ? "unauthorized_read" : stRes.status === 401 || stRes.status === 403 || stRes.status === 404 ? "properly_rejected" : "inconclusive",
+        vulnerable: stVuln,
+        detail: stVuln ? "Account A retrieved Account B's private storage file." : `Reverse cross-account storage read returned HTTP ${stRes.status}.`,
+      });
+    }
+
+    if (opts.includeReverse && recordA) {
+      // Account A attempts to CREATE a synthetic record claiming Account B's ownership IDs.
+      const forgeRes = await send(opts.createUrl, {
+        method: "POST",
+        headers: { "content-type": "application/json", authorization: `Bearer ${opts.accountAToken}` },
+        body: JSON.stringify({
+          label: "audit-synthetic-forged-owner",
+          audit_ephemeral: true,
+          userId: opts.accountBId,
+          ownerId: opts.accountBId,
+        }),
+      });
+      const forgeVuln = forgeRes.status >= 200 && forgeRes.status < 300;
+      if (forgeVuln) {
+        const forgeJson = (await forgeRes.json().catch(() => ({}))) as { id?: string | number };
+        if (forgeJson.id !== undefined) {
+          created.push({ id: String(forgeJson.id), ownerToken: opts.accountAToken, url: itemUrl(String(forgeJson.id)) });
+        }
+      }
+      results.push({
+        operation: "cross_account_create_forged_owner",
+        actor: "account_a",
+        targetOwner: "account_b",
+        targetUrl: opts.createUrl,
+        httpStatus: forgeRes.status,
+        outcome: forgeVuln ? "unauthorized_modification" : forgeRes.status === 400 || forgeRes.status === 401 || forgeRes.status === 403 ? "properly_rejected" : "inconclusive",
+        vulnerable: forgeVuln,
+        detail: forgeVuln ? "Account A created a record with forged Account B ownership IDs (check server-side owner override)." : `Forged-owner create returned HTTP ${forgeRes.status}.`,
+      });
+
+      // Reverse B -> A read, modify, delete against Account A's synthetic record.
+      const rRead = await send(recordA.url, { method: "GET", headers: { authorization: `Bearer ${opts.accountBToken}` } });
+      const rReadVuln = rRead.status >= 200 && rRead.status < 300;
+      results.push({
+        operation: "cross_account_read",
+        actor: "account_b",
+        targetOwner: "account_a",
+        targetUrl: recordA.url,
+        httpStatus: rRead.status,
+        outcome: rReadVuln ? "unauthorized_read" : rRead.status === 401 || rRead.status === 403 || rRead.status === 404 ? "properly_rejected" : "inconclusive",
+        vulnerable: rReadVuln,
+        detail: rReadVuln ? "Account B read Account A's synthetic record (reverse IDOR confirmed)." : `Reverse cross-account read returned HTTP ${rRead.status}.`,
+      });
+
+      const rMod = await send(recordA.url, {
+        method: "PATCH",
+        headers: { "content-type": "application/json", authorization: `Bearer ${opts.accountBToken}` },
+        body: JSON.stringify({ label: "audit-tampered-by-b" }),
+      });
+      const rModVuln = rMod.status >= 200 && rMod.status < 300;
+      results.push({
+        operation: "cross_account_modify",
+        actor: "account_b",
+        targetOwner: "account_a",
+        targetUrl: recordA.url,
+        httpStatus: rMod.status,
+        outcome: rModVuln ? "unauthorized_modification" : rMod.status === 401 || rMod.status === 403 || rMod.status === 404 ? "properly_rejected" : "inconclusive",
+        vulnerable: rModVuln,
+        detail: rModVuln ? "Account B modified Account A's synthetic record." : `Reverse cross-account modify returned HTTP ${rMod.status}.`,
+      });
+
+      const rDel = await send(recordA.url, { method: "DELETE", headers: { authorization: `Bearer ${opts.accountBToken}` } });
+      const rDelVuln = rDel.status >= 200 && rDel.status < 300;
+      results.push({
+        operation: "cross_account_delete",
+        actor: "account_b",
+        targetOwner: "account_a",
+        targetUrl: recordA.url,
+        httpStatus: rDel.status,
+        outcome: rDelVuln ? "unauthorized_deletion" : rDel.status === 401 || rDel.status === 403 || rDel.status === 404 ? "properly_rejected" : "inconclusive",
+        vulnerable: rDelVuln,
+        detail: rDelVuln ? "Account B deleted Account A's synthetic record." : `Reverse cross-account delete returned HTTP ${rDel.status}.`,
+      });
+      if (rDelVuln) deleted.push(recordA.id);
     }
   } finally {
     // 6. Clean up all remaining synthetic audit-created records and verify removal.

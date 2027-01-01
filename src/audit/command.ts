@@ -554,7 +554,7 @@ export async function runBigModeAudit(opts: AuditCommandOptions): Promise<BigMod
     say(`firebase          ${firebaseAssessment.summary}`);
     const discoveredCollections = [...new Set([
       ...(inventory?.resources.filter((r) => r.kind === "firestore_collection").map((r) => r.name) ?? []),
-      ...DEFAULT_FIRESTORE_COLLECTIONS,
+      ...(guessTables ? DEFAULT_FIRESTORE_COLLECTIONS : []),
     ])].slice(0, 15);
     for (const proj of firebaseAssessment.projects) {
       if (!proj.authorizedInScope) {
@@ -574,6 +574,7 @@ export async function runBigModeAudit(opts: AuditCommandOptions): Promise<BigMod
           projectId: proj.projectId,
           ...(proj.storageBucket !== undefined ? { storageBucket: proj.storageBucket } : {}),
           collections: discoveredCollections,
+          allowDefaultGuesses: guessTables,
         });
         writeJsonAtomic(fbPath, fbReport);
         say(summarizeFirebaseAudit(fbReport));
