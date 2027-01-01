@@ -182,3 +182,22 @@ export { runAiAgentLoop } from "./agent/executor.js";
 export type { AgentEventType, AgentProgressEvent, AgentRunOptions, AgentRunResult, AgentStepRecord, AgentStopReason, AgentToolInvoker } from "./agent/executor.js";
 export { AgentDecisionSchema, createLlmClient, extractJsonObject, parseAgentDecision, resolveLlmConfig } from "./agent/llm.js";
 export type { AgentDecision, LlmClient, LlmMessage, LlmProviderConfig, LlmResponse, ResolveLlmOptions } from "./agent/llm.js";
+export {
+  TempAuthConfigFileSchema,
+  buildTempAccountIsolationConfig,
+  detectAuthRequirement,
+  loadTempAuthConfig,
+  resolveClientEnvTokens,
+  runWithTempAccounts,
+  summarizeConditionalAuth,
+} from "./auth/conditional.js";
+export type {
+  AuthDetectionInput,
+  AuthRequirementAssessment,
+  CleanupReport,
+  CleanupVerificationCheck,
+  ConditionalAuthResult,
+  TempAccountLifecycleOptions,
+  TempAccountRecord,
+} from "./auth/conditional.js";
+export type { TempAccountsPolicy } from "./scope.js";

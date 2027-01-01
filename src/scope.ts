@@ -13,6 +13,7 @@ import {
 import {
   HOSTNAME_RE,
   HOST_PATTERN_RE,
+  hostMatches,
   isBlockedHost,
   isBlockedPath,
   isMultiTenantBase,
@@ -67,6 +68,22 @@ const ContactSchema = z.strictObject({
   phone: z.string().regex(/^\+[1-9]\d{6,14}$/, "E.164 phone number, for example +21620123456").optional(),
 });
 
+const TempAccountsPolicySchema = z.strictObject({
+  max_accounts: z.number().int().min(1).max(2).default(2),
+  email_domain: z.string().max(253).regex(HOSTNAME_RE, "lowercase DNS domain name"),
+  signup_url: z.string().url().max(500),
+  login_url: z.string().url().max(500).optional(),
+  logout_url: z.string().url().max(500).optional(),
+  delete_url: z.string().url().max(500).optional(),
+  delete_method: z.enum(["DELETE", "POST"]).default("DELETE"),
+  profile_url: z.string().url().max(500).optional(),
+  test_data_create_url: z.string().url().max(500).optional(),
+  test_data_delete_url: z.string().url().max(500).optional(),
+  cleanup_token_env: z.string().regex(/^[A-Z_][A-Z0-9_]{0,63}$/, "uppercase env var name").optional(),
+  token_json_path: z.string().regex(/^[a-zA-Z0-9_.-]{1,80}$/).optional(),
+  account_id_json_path: z.string().regex(/^[a-zA-Z0-9_.-]{1,80}$/).optional(),
+});
+
 const ScopeSchema = z
   .strictObject({
     version: z.literal(1),
@@ -74,9 +91,10 @@ const ScopeSchema = z
     window: WindowSchema,
     environment: z.enum(["production", "staging", "preview"]),
     targets: TargetsSchema,
-    allowed_actions: z.array(z.enum(["read", "canary_write"])).min(1).max(2),
+    allowed_actions: z.array(z.enum(["read", "canary_write", "temp_account_test"])).min(1).max(3),
     canary_tables: z.array(tableName).max(20).default([]),
     read_only_post_rpcs: z.array(z.string().regex(/^[a-z_][a-z0-9_]{0,62}$/i, "RPC name must be a plain identifier")).max(100).optional(),
+    temp_accounts: TempAccountsPolicySchema.optional(),
     limits: LimitsSchema,
     emergency_contact: ContactSchema,
   })
@@ -140,9 +158,45 @@ const ScopeSchema = z
       if (s.canary_tables.length === 0) add(["canary_tables"], "canary_write requires at least one canary table");
       if (t.supabase_projects.length === 0) add(["targets", "supabase_projects"], "canary_write requires a Supabase project");
     }
+    if (s.temp_accounts !== undefined) {
+      const checkTempUrl = (field: string, raw: string | undefined): void => {
+        if (raw === undefined) return;
+        const normalized = raw.replace(/\{id\}/g, "placeholder");
+        let u: URL;
+        try {
+          u = new URL(normalized);
+        } catch {
+          add(["temp_accounts", field], "not a valid URL");
+          return;
+        }
+        if (u.protocol !== "https:") add(["temp_accounts", field], "must be https");
+        if (u.username || u.password || u.port) add(["temp_accounts", field], "no credentials or non-default ports");
+        const inHosts = t.hosts.some((p) => hostMatches(u.hostname.toLowerCase(), p));
+        const inProjects = t.supabase_projects.some((ref) => u.hostname.toLowerCase() === `${ref}.supabase.co`);
+        const inApis = t.api_bases.some((b) => {
+          try {
+            const base = new URL(b);
+            return u.origin === base.origin;
+          } catch {
+            return false;
+          }
+        });
+        if (!inHosts && !inProjects && !inApis) {
+          add(["temp_accounts", field], `${u.hostname} must be declared in scope.targets`);
+        }
+      };
+      checkTempUrl("signup_url", s.temp_accounts.signup_url);
+      checkTempUrl("login_url", s.temp_accounts.login_url);
+      checkTempUrl("logout_url", s.temp_accounts.logout_url);
+      checkTempUrl("delete_url", s.temp_accounts.delete_url);
+      checkTempUrl("profile_url", s.temp_accounts.profile_url);
+      checkTempUrl("test_data_create_url", s.temp_accounts.test_data_create_url);
+      checkTempUrl("test_data_delete_url", s.temp_accounts.test_data_delete_url);
+    }
   });
 
 export type Scope = z.infer<typeof ScopeSchema>;
+export type TempAccountsPolicy = z.infer<typeof TempAccountsPolicySchema>;
 
 // Only objects produced by parseScope are accepted by createGuard. A hand-built object is rejected.
 const validated = new WeakSet<object>();

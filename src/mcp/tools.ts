@@ -10,6 +10,16 @@ import type { AiReport } from "../ai/types.js";
 import { anonCommand } from "../anon/command.js";
 import { runBigModeAudit } from "../audit/command.js";
 import { authCommand } from "../auth/command.js";
+import {
+  buildTempAccountIsolationConfig,
+  detectAuthRequirement,
+  loadTempAuthConfig,
+  resolveClientEnvTokens,
+  runWithTempAccounts,
+} from "../auth/conditional.js";
+import type { AnonReport } from "../anon/types.js";
+import { runIsolation } from "../isolation/run.js";
+import { writeIsolationReportFile } from "../isolation/report.js";
 import { fileBudget } from "../budget.js";
 import { depsCommand } from "../deps/command.js";
 import { dnsCommand } from "../dns/command.js";
@@ -228,6 +238,8 @@ export function buildBigModeTools(): McpToolDefinition[] {
         supabase_ref: z.string().regex(/^[a-z]{20}$/).optional(),
         anon_key_env: z.string().regex(/^[A-Z_][A-Z0-9_]{0,127}$/).optional(),
         isolation_path: z.string().min(1).optional(),
+        temp_auth_config_path: z.string().min(1).optional(),
+        auto_auth: z.boolean().default(true),
         mass_assignment: z.boolean().default(false),
         catalog_path: z.string().min(1).optional(),
         sql_paths: z.array(z.string().min(1)).default([]),
@@ -262,6 +274,8 @@ export function buildBigModeTools(): McpToolDefinition[] {
         if (args.supabase_ref) cliArgs.push("--supabase", args.supabase_ref);
         if (args.anon_key_env) cliArgs.push("--anon-key-env", args.anon_key_env);
         if (args.isolation_path) cliArgs.push("--isolation", args.isolation_path);
+        if (args.temp_auth_config_path) cliArgs.push("--temp-auth-config", args.temp_auth_config_path);
+        if (!args.auto_auth) cliArgs.push("--no-auto-auth");
         if (args.mass_assignment) cliArgs.push("--mass-assignment");
         if (args.catalog_path) cliArgs.push("--catalog", args.catalog_path);
         for (const s of args.sql_paths) cliArgs.push("--sql", s);
@@ -1006,6 +1020,115 @@ export function buildBigModeTools(): McpToolDefinition[] {
         }
         const purged = createLedger(loaded.scope).purge({ reportPath: resolve(args.report_path) });
         return { ok: true, deletedCount: purged.deleted.length, ...purged };
+      },
+    }),
+
+    defineTool({
+      name: "auth_lifecycle_assess",
+      title: "Assess Conditional Auth Requirement",
+      description: "Inspect actual unauthenticated inventory/anon/web outputs to decide whether authenticated testing is needed and which tier (client credentials vs authorized temp accounts) is available.",
+      requiresSessionAuth: true,
+      annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true },
+      schema: z.strictObject({
+        scope_path: scopePathField.optional(),
+        target_url: z.string().url().optional(),
+        inventory_path: z.string().min(1).optional(),
+        anon_report_path: z.string().min(1).optional(),
+        web_report_path: z.string().min(1).optional(),
+        temp_auth_config_path: z.string().min(1).optional(),
+      }),
+      async execute(args, ctx) {
+        const verified = verifyScopeAuthorization(resolveScopeArg(args.scope_path, ctx), {
+          requireOpenWindow: false,
+          requireNotKilled: false,
+        });
+        const targetOrigin = new URL(resolveTargetUrlFromScope(verified.scope, args.target_url)).origin;
+        const inventory = args.inventory_path ? (readJsonIfExists(resolve(args.inventory_path)) as Inventory | undefined) : undefined;
+        const anon = args.anon_report_path ? (readJsonIfExists(resolve(args.anon_report_path)) as AnonReport | undefined) : undefined;
+        const web = args.web_report_path
+          ? (readJsonIfExists(resolve(args.web_report_path)) as { observations?: Array<{ path: string; headStatus: number | null; optionsStatus: number | null }> } | undefined)
+          : undefined;
+        const assessment = detectAuthRequirement({
+          targetOrigin,
+          ...(inventory !== undefined ? { inventory } : {}),
+          ...(anon !== undefined ? { anon } : {}),
+          ...(web?.observations !== undefined ? { webObservations: web.observations } : {}),
+        });
+        const envRoles = Object.keys(resolveClientEnvTokens());
+        const tempPolicy = args.temp_auth_config_path
+          ? loadTempAuthConfig(args.temp_auth_config_path)
+          : verified.scope.temp_accounts;
+        const tempAuthorized = verified.scope.allowed_actions.includes("temp_account_test") && tempPolicy !== undefined;
+        const recommendedStrategy = !assessment.needsAuthentication
+          ? "not_needed"
+          : envRoles.length > 0
+            ? "client_credentials"
+            : tempAuthorized
+              ? "temp_accounts"
+              : "auth_required_not_authorized";
+        return {
+          ok: true,
+          assessment,
+          clientEnvRolesAvailable: envRoles,
+          tempAccountsAuthorized: tempAuthorized,
+          recommendedStrategy,
+        };
+      },
+    }),
+
+    defineTool({
+      name: "temp_account_run",
+      title: "Run Authorized Temporary-Account Test & Cleanup",
+      description: "Provision up to 2 minimal temporary test accounts (ONLY when temp_account_test is explicitly authorized in scope), run authenticated isolation probes on protected routes, delete all created data/sessions/accounts, and verify cleanup.",
+      requiresSessionAuth: true,
+      annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
+      schema: z.strictObject({
+        scope_path: scopePathField.optional(),
+        target_url: z.string().url().optional(),
+        protected_routes: z.array(z.string().url()).max(25).default([]),
+        temp_auth_config_path: z.string().min(1).optional(),
+        out_path: z.string().min(1).optional(),
+      }),
+      async execute(args, ctx) {
+        const verified = verifyScopeAuthorization(resolveScopeArg(args.scope_path, ctx), {
+          requireOpenWindow: true,
+          requireNotKilled: true,
+          requiredActions: ["temp_account_test"],
+          ...(args.target_url !== undefined ? { targetUrl: args.target_url } : {}),
+          ...(ctx.guardOptions !== undefined ? { guardOptions: ctx.guardOptions } : {}),
+        });
+        const policy = args.temp_auth_config_path
+          ? loadTempAuthConfig(args.temp_auth_config_path)
+          : verified.scope.temp_accounts;
+        if (policy === undefined) {
+          throw new UsageError("temp_account_run requires temp_accounts in scope.json or temp_auth_config_path");
+        }
+        const targetOrigin = new URL(resolveTargetUrlFromScope(verified.scope, args.target_url)).origin;
+        const { logs, say } = makeLogCollector("temp_account_run", ctx);
+        const ownerTerms = [verified.scope.authorization.owner_name, verified.scope.emergency_contact.name];
+        const isoOutPath = resolve(args.out_path ?? `${verified.scopePath}.isolation.json`);
+
+        const lifecycle = await runWithTempAccounts(
+          { scope: verified.scope, policy, say },
+          async (accounts, roles) => {
+            const config = buildTempAccountIsolationConfig(targetOrigin, args.protected_routes, roles, accounts);
+            const ledger = createLedger(verified.scope, { dir: verified.evidenceDir });
+            const recorder = createRecorder(verified.guard, ledger);
+            const redactor = createRedactor({ extraTerms: ownerTerms });
+            const report = await runIsolation({ guard: verified.guard, recorder, redactor, config, ledger });
+            writeIsolationReportFile(isoOutPath, report);
+            return report;
+          },
+        );
+        return {
+          ok: lifecycle.error === undefined && lifecycle.cleanup.fullyClean,
+          accountsUsed: lifecycle.accountsUsed,
+          cleanup: lifecycle.cleanup,
+          isolationOutPath: lifecycle.result !== undefined ? isoOutPath : undefined,
+          isolationSummary: lifecycle.result?.summary,
+          ...(lifecycle.error !== undefined ? { executionError: (lifecycle.error as Error).message } : {}),
+          logs,
+        };
       },
     }),
 

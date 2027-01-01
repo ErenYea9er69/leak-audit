@@ -43,7 +43,7 @@ export interface VerifiedScopeSummary {
 export interface VerifyScopeOptions {
   requireOpenWindow?: boolean;
   requireNotKilled?: boolean;
-  requiredActions?: readonly ("read" | "canary_write")[];
+  requiredActions?: readonly ("read" | "canary_write" | "temp_account_test")[];
   targetUrl?: string;
   supabaseRef?: string;
   guardOptions?: GuardOptions;

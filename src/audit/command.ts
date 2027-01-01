@@ -6,7 +6,20 @@ import { probeLiveAiAndMcp } from "../ai/live.js";
 import type { AiReport } from "../ai/types.js";
 import { anonCommand } from "../anon/command.js";
 import { authCommand } from "../auth/command.js";
+import {
+  buildTempAccountIsolationConfig,
+  detectAuthRequirement,
+  loadTempAuthConfig,
+  resolveClientEnvTokens,
+  runWithTempAccounts,
+  summarizeConditionalAuth,
+  type ConditionalAuthResult,
+} from "../auth/conditional.js";
+import type { AnonReport } from "../anon/types.js";
 import { crawlWithBrowser, type BrowserCrawlResult } from "../browser/crawler.js";
+import { buildAutoIsolationConfig } from "../isolation/auto.js";
+import { runIsolation } from "../isolation/run.js";
+import { summarizeIsolation, writeIsolationReportFile } from "../isolation/report.js";
 import { depsCommand } from "../deps/command.js";
 import { analyzeDnsSnapshot, summarizeDns } from "../dns/checks.js";
 import { dnsCommand } from "../dns/command.js";
@@ -35,7 +48,8 @@ import { VERSION } from "../version.js";
 import { webCommand } from "../web/command.js";
 
 export const AUDIT_USAGE = `  stranger-test audit <scope.json> [--target <https-url>] [--supabase <ref>] [--anon-key-env NAME]
-                                   [--isolation <file>] [--mass-assignment] [--catalog <file>] [--sql <path>]...
+                                   [--isolation <file>] [--temp-auth-config <file>] [--no-auto-auth]
+                                   [--mass-assignment] [--catalog <file>] [--sql <path>]...
                                    [--bucket <name>]... [--guess-tables] [--no-browser] [--no-dns]
                                    [--secrets-bundle <path>]... [--secrets-repo <path>]...
                                    [--package-json <f>]... [--lockfile <f>]... [--workflow <f>]... [--advisories <f>]
@@ -43,11 +57,10 @@ export const AUDIT_USAGE = `  stranger-test audit <scope.json> [--target <https-
                                    [--events <f>] [--oauth <f>]
                                    [--format html|md|json] [--out <file>]`;
 
-export const AUDIT_DESCRIPTION = `audit     Big Mode (only supported audit mode): verified end-to-end security audit backed by a real scope.json.
-          Auto-chains recon, optional Playwright crawl, guard-wrapped planner, web headers/CORS, auth cookies/cache,
-          live DNS/TLS (or snapshot), AI/MCP discovery/static checks, egress/OAuth analysis, anon (including validated
-          env publishable key for Supabase), isolate (--isolation), mass-assignment (--mass-assignment + canary_write),
-          storage (--bucket), internals (--catalog/--sql), secrets, deps, and builds one unified redacted report.`;
+export const AUDIT_DESCRIPTION = `audit     Big Mode (only supported audit mode): ID-free first security audit backed by a real scope.json.
+          Always runs all unauthenticated checks first (recon, browser, planner, web, auth, DNS/TLS, AI/MCP, egress,
+          anon, storage, internals, secrets, deps), then conditionally switches to authenticated testing using
+          client-provided credentials or explicitly authorized temporary accounts (with verified cleanup).`;
 
 export interface AuditCommandOptions {
   scope: Scope;
@@ -57,6 +70,9 @@ export interface AuditCommandOptions {
   supabaseRef?: string;
   args: string[];
   say?: (line: string) => void;
+  tempAuthTransport?: typeof fetch;
+  tempAuthResolveHost?: (host: string) => Promise<readonly string[]>;
+  env?: NodeJS.ProcessEnv;
 }
 
 export interface BigModeRunResult {
@@ -66,6 +82,7 @@ export interface BigModeRunResult {
   skipped: string[];
   artifacts: Record<string, string>;
   reportPath: string;
+  conditionalAuth: ConditionalAuthResult;
   reportSummary?: {
     headline: string;
     counts: AuditReport["counts"];
@@ -91,6 +108,8 @@ export async function runBigModeAudit(opts: AuditCommandOptions): Promise<BigMod
   let effectiveSupabaseArg = supabaseRef;
   let anonKeyEnv: string | undefined;
   let isolationPath: string | undefined;
+  let tempAuthConfigPath: string | undefined;
+  let autoAuth = true;
   let runMassAssign = false;
   let catalogPath: string | undefined;
   const sqlPaths: string[] = [];
@@ -130,6 +149,10 @@ export async function runBigModeAudit(opts: AuditCommandOptions): Promise<BigMod
       anonKeyEnv = v;
     } else if (f === "--isolation") {
       isolationPath = needVal(f, opts.args[++i]);
+    } else if (f === "--temp-auth-config") {
+      tempAuthConfigPath = needVal(f, opts.args[++i]);
+    } else if (f === "--no-auto-auth") {
+      autoAuth = false;
     } else if (f === "--mass-assignment") {
       runMassAssign = true;
     } else if (f === "--catalog") {
@@ -400,8 +423,107 @@ export async function runBigModeAudit(opts: AuditCommandOptions): Promise<BigMod
     skipped.push("anon (no in-scope Supabase project discovered or declared)");
   }
 
-  // 10. Two-account isolation
+  // 10. Storage, internals, secrets, deps (all unauthenticated / offline before conditional auth)
+  if (effectiveRef !== undefined && buckets.length > 0) {
+    const storagePath = `${base}.storage.json`;
+    await runPhase("storage", async () => {
+      const stArgs = ["--project-ref", effectiveRef, "--out", storagePath];
+      if (anonKeyEnv !== undefined) stArgs.push("--anon-key-env", anonKeyEnv);
+      for (const b of buckets) stArgs.push("--bucket", b);
+      for (const s of sqlPaths) stArgs.push("--sql", s);
+      await storageCommand(scopePath, stArgs, ownerTerms, say, { scope, guard });
+      if (existsSync(storagePath)) {
+        artifacts["storage"] = storagePath;
+        reportArgs.push("--storage", storagePath);
+      }
+    });
+  } else {
+    skipped.push("storage (pass --bucket <name> with an in-scope Supabase project)");
+  }
+
+  if (catalogPath !== undefined || sqlPaths.length > 0) {
+    const internalsPath = `${base}.internals.json`;
+    await runPhase("internals", async () => {
+      const intArgs = ["--out", internalsPath];
+      if (catalogPath !== undefined) intArgs.push("--catalog", catalogPath);
+      for (const s of sqlPaths) intArgs.push("--sql", s);
+      await internalsCommand(scopePath, intArgs, ownerTerms, say);
+      if (existsSync(internalsPath)) {
+        artifacts["internals"] = internalsPath;
+        reportArgs.push("--internals", internalsPath);
+      }
+    });
+  } else {
+    skipped.push("internals (pass --catalog <file> or --sql <path>)");
+  }
+
+  if (secretsBundles.length > 0 || secretsRepos.length > 0) {
+    const secretsPath = `${base}.secrets.json`;
+    await runPhase("secrets", async () => {
+      const secArgs = ["--out", secretsPath];
+      for (const b of secretsBundles) secArgs.push("--bundle", b);
+      for (const r of secretsRepos) secArgs.push("--repo", r);
+      await secretsCommand(scopePath, secArgs, ownerTerms, say);
+      if (existsSync(secretsPath)) {
+        artifacts["secrets"] = secretsPath;
+        reportArgs.push("--secrets", secretsPath);
+      }
+    });
+  } else {
+    skipped.push("secrets (pass --secrets-bundle or --secrets-repo)");
+  }
+
+  if (packageJsons.length > 0 || lockfiles.length > 0 || workflows.length > 0) {
+    const depsPath = `${base}.deps.json`;
+    await runPhase("deps", async () => {
+      const depArgs = ["--out", depsPath];
+      for (const p of packageJsons) depArgs.push("--package-json", p);
+      for (const l of lockfiles) depArgs.push("--lockfile", l);
+      for (const w of workflows) depArgs.push("--workflow", w);
+      if (advisoriesPath !== undefined) depArgs.push("--advisories", advisoriesPath);
+      await depsCommand(scopePath, depArgs, say);
+      if (existsSync(depsPath)) {
+        artifacts["deps"] = depsPath;
+        reportArgs.push("--deps", depsPath);
+      }
+    });
+  } else {
+    skipped.push("deps (pass --package-json, --lockfile, or --workflow)");
+  }
+
+  // 11. Conditional Authentication (ID-free phase complete -> assess real auth signals & switch if needed)
+  const anonReport = artifacts["anon"] && existsSync(artifacts["anon"])
+    ? (JSON.parse(readFileSync(artifacts["anon"], "utf8")) as AnonReport)
+    : undefined;
+  const webReport = artifacts["web"] && existsSync(artifacts["web"])
+    ? (JSON.parse(readFileSync(artifacts["web"], "utf8")) as { observations?: Array<{ path: string; headStatus: number | null; optionsStatus: number | null }> })
+    : undefined;
+  const assessment = detectAuthRequirement({
+    targetOrigin,
+    ...(inventory !== undefined ? { inventory } : {}),
+    ...(anonReport !== undefined ? { anon: anonReport } : {}),
+    ...(webReport?.observations !== undefined ? { webObservations: webReport.observations } : {}),
+    ...(crawl?.available ? { browserApiRoutes: crawl.apiRoutes } : {}),
+  });
+
+  const envRoles = autoAuth ? resolveClientEnvTokens(opts.env ?? process.env) : {};
+  const tempPolicy = tempAuthConfigPath !== undefined
+    ? loadTempAuthConfig(tempAuthConfigPath)
+    : scope.temp_accounts;
+  const tempAuthorized = scope.allowed_actions.includes("temp_account_test") && tempPolicy !== undefined;
+
+  let conditionalAuth: ConditionalAuthResult = {
+    startedUnauthenticated: true,
+    assessment,
+    strategy: "not_needed",
+    authenticatedTestingRan: false,
+    tempAccountsUsed: 0,
+    notes: [],
+  };
+
+  say(`\n=== conditional-auth ===`);
   if (isolationPath !== undefined) {
+    conditionalAuth.strategy = "client_credentials";
     const isoPath = `${base}.isolation.json`;
     await runPhase("isolate", async () => {
       const isoArgs = [isolationPath!, "--out", isoPath];
@@ -410,13 +532,105 @@ export async function runBigModeAudit(opts: AuditCommandOptions): Promise<BigMod
       if (existsSync(isoPath)) {
         artifacts["isolation"] = isoPath;
         reportArgs.push("--isolation", isoPath);
+        conditionalAuth.authenticatedTestingRan = true;
       }
     });
+    conditionalAuth.notes.push("Used client-provided --isolation configuration after unauthenticated phases completed.");
+  } else if (autoAuth && assessment.needsAuthentication && Object.keys(envRoles).length > 0) {
+    conditionalAuth.strategy = "client_credentials";
+    const isoPath = `${base}.isolation.json`;
+    await runPhase("isolate (client env tokens)", async () => {
+      const autoBuilt = buildAutoIsolationConfig({
+        appOrigin: targetOrigin,
+        accountARequests: crawl?.available
+          ? crawl.requests
+          : assessment.protectedRoutes
+              .filter((r) => r.startsWith("https://"))
+              .map((url) => ({ url, method: "GET", resourceType: "fetch", queryKeys: [], bodyKeys: [], hasAuthHeader: true, hasCookie: false })),
+      });
+      autoBuilt.config.roles = envRoles;
+      const ledger = createLedger(scope, { dir: evidenceDir });
+      const recorder = createRecorder(guard, ledger);
+      const redactor = createRedactor({ extraTerms: ownerTerms });
+      const report = await runIsolation({
+        guard,
+        recorder,
+        redactor,
+        config: autoBuilt.config,
+        ledger,
+        ...(inventory !== undefined ? { inventory } : {}),
+      });
+      writeIsolationReportFile(isoPath, report);
+      say(summarizeIsolation(report));
+      artifacts["isolation"] = isoPath;
+      reportArgs.push("--isolation", isoPath);
+      conditionalAuth.authenticatedTestingRan = true;
+    });
+    conditionalAuth.notes.push(`Used client-provided environment role tokens (${Object.keys(envRoles).join(", ")}) without creating any account.`);
+  } else if (autoAuth && assessment.needsAuthentication && tempAuthorized) {
+    conditionalAuth.strategy = "temp_accounts";
+    const isoPath = `${base}.isolation.json`;
+    say(`  switching to authorized temporary test account(s) (max ${Math.min(tempPolicy.max_accounts, 2)})`);
+    const lifecycle = await runWithTempAccounts(
+      {
+        scope,
+        policy: tempPolicy,
+        ...(opts.tempAuthTransport !== undefined ? { transport: opts.tempAuthTransport } : {}),
+        ...(opts.tempAuthResolveHost !== undefined ? { resolveHost: opts.tempAuthResolveHost } : {}),
+        ...(opts.env !== undefined ? { env: opts.env } : {}),
+        say,
+      },
+      async (accounts, roles) => {
+        const config = buildTempAccountIsolationConfig(targetOrigin, assessment.protectedRoutes, roles, accounts);
+        const ledger = createLedger(scope, { dir: evidenceDir });
+        const recorder = createRecorder(guard, ledger);
+        const redactor = createRedactor({ extraTerms: ownerTerms });
+        const report = await runIsolation({
+          guard,
+          recorder,
+          redactor,
+          config,
+          ledger,
+          ...(inventory !== undefined ? { inventory } : {}),
+        });
+        writeIsolationReportFile(isoPath, report);
+        say(summarizeIsolation(report));
+        artifacts["isolation"] = isoPath;
+        reportArgs.push("--isolation", isoPath);
+        return report;
+      },
+    );
+    conditionalAuth.tempAccountsUsed = lifecycle.accountsUsed;
+    conditionalAuth.cleanup = lifecycle.cleanup;
+    conditionalAuth.authenticatedTestingRan = lifecycle.result !== undefined;
+    if (lifecycle.error !== undefined) {
+      const msg = (lifecycle.error as Error).message;
+      conditionalAuth.notes.push(`Authenticated temp-account phase encountered an error: ${msg}`);
+      skipped.push(`isolate (temp account error: ${msg})`);
+    } else {
+      ran.push("isolate (temp accounts)");
+    }
+    if (!lifecycle.cleanup.fullyClean) {
+      conditionalAuth.notes.push(
+        `CLEANUP INCOMPLETE: ${lifecycle.cleanup.accountsUnremoved.length} account(s), ${lifecycle.cleanup.sessionsUnrevoked.length} session(s), ${lifecycle.cleanup.testDataUnremoved.length} test record(s) could not be verified removed.`,
+      );
+    }
+  } else if (assessment.needsAuthentication) {
+    conditionalAuth.strategy = "auth_required_not_authorized";
+    conditionalAuth.notes.push(
+      "Authentication is required for deeper testing, but neither client credentials (--isolation or USER_A_TOKEN/USER_B_TOKEN) nor temp_account_test authorization were provided.",
+    );
+    skipped.push("isolate (auth required: supply --isolation / role env tokens, or authorize temp_account_test in scope.json)");
   } else {
-    skipped.push("isolate (pass --isolation <file>)");
+    skipped.push("isolate (no auth-gated endpoints detected during unauthenticated phase)");
   }
 
-  // 11. Mass assignment (strictly requires canary_write + isolation file)
+  const conditionalAuthPath = `${base}.conditional-auth.json`;
+  writeJsonAtomic(conditionalAuthPath, conditionalAuth);
+  artifacts["conditionalAuth"] = conditionalAuthPath;
+  say(summarizeConditionalAuth(conditionalAuth));
+
+  // 12. Mass assignment (strictly requires canary_write + isolation file)
   if (runMassAssign) {
     if (isolationPath === undefined) {
       skipped.push("mass-assignment (requires --isolation <file>)");
@@ -438,78 +652,7 @@ export async function runBigModeAudit(opts: AuditCommandOptions): Promise<BigMod
     skipped.push("mass-assignment (opt-in via --mass-assignment with canary_write scope)");
   }
 
-  // 12. Storage exposure
-  if (effectiveRef !== undefined && buckets.length > 0) {
-    const storagePath = `${base}.storage.json`;
-    await runPhase("storage", async () => {
-      const stArgs = ["--project-ref", effectiveRef, "--out", storagePath];
-      if (anonKeyEnv !== undefined) stArgs.push("--anon-key-env", anonKeyEnv);
-      for (const b of buckets) stArgs.push("--bucket", b);
-      for (const s of sqlPaths) stArgs.push("--sql", s);
-      await storageCommand(scopePath, stArgs, ownerTerms, say, { scope, guard });
-      if (existsSync(storagePath)) {
-        artifacts["storage"] = storagePath;
-        reportArgs.push("--storage", storagePath);
-      }
-    });
-  } else {
-    skipped.push("storage (pass --bucket <name> with an in-scope Supabase project)");
-  }
-
-  // 13. Database internals
-  if (catalogPath !== undefined || sqlPaths.length > 0) {
-    const internalsPath = `${base}.internals.json`;
-    await runPhase("internals", async () => {
-      const intArgs = ["--out", internalsPath];
-      if (catalogPath !== undefined) intArgs.push("--catalog", catalogPath);
-      for (const s of sqlPaths) intArgs.push("--sql", s);
-      await internalsCommand(scopePath, intArgs, ownerTerms, say);
-      if (existsSync(internalsPath)) {
-        artifacts["internals"] = internalsPath;
-        reportArgs.push("--internals", internalsPath);
-      }
-    });
-  } else {
-    skipped.push("internals (pass --catalog <file> or --sql <path>)");
-  }
-
-  // 14. Secrets & agent-config exposure
-  if (secretsBundles.length > 0 || secretsRepos.length > 0) {
-    const secretsPath = `${base}.secrets.json`;
-    await runPhase("secrets", async () => {
-      const secArgs = ["--out", secretsPath];
-      for (const b of secretsBundles) secArgs.push("--bundle", b);
-      for (const r of secretsRepos) secArgs.push("--repo", r);
-      await secretsCommand(scopePath, secArgs, ownerTerms, say);
-      if (existsSync(secretsPath)) {
-        artifacts["secrets"] = secretsPath;
-        reportArgs.push("--secrets", secretsPath);
-      }
-    });
-  } else {
-    skipped.push("secrets (pass --secrets-bundle or --secrets-repo)");
-  }
-
-  // 15. Dependencies / supply chain
-  if (packageJsons.length > 0 || lockfiles.length > 0 || workflows.length > 0) {
-    const depsPath = `${base}.deps.json`;
-    await runPhase("deps", async () => {
-      const depArgs = ["--out", depsPath];
-      for (const p of packageJsons) depArgs.push("--package-json", p);
-      for (const l of lockfiles) depArgs.push("--lockfile", l);
-      for (const w of workflows) depArgs.push("--workflow", w);
-      if (advisoriesPath !== undefined) depArgs.push("--advisories", advisoriesPath);
-      await depsCommand(scopePath, depArgs, say);
-      if (existsSync(depsPath)) {
-        artifacts["deps"] = depsPath;
-        reportArgs.push("--deps", depsPath);
-      }
-    });
-  } else {
-    skipped.push("deps (pass --package-json, --lockfile, or --workflow)");
-  }
-
-  // 16. Unified report (with chained key + DB Critical correlation)
+  // 13. Unified report (with chained key + DB Critical correlation)
   say(`\n=== report ===`);
   const jsonReportPath = format === "json" ? reportPath : `${base}.report.json`;
   if (format !== "json") {
@@ -541,6 +684,7 @@ export async function runBigModeAudit(opts: AuditCommandOptions): Promise<BigMod
     skipped,
     artifacts,
     reportPath,
+    conditionalAuth,
     ...(reportSummary !== undefined ? { reportSummary } : {}),
   };
 }

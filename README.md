@@ -43,7 +43,15 @@ $env:STRANGER_TEST_MCP_TOKEN = "your-strong-session-token"
 node .\dist\src\cli.js mcp --require-auth --scope .\scope.json
 ```
 
-All capabilities are exposed as typed MCP tools (`scope_init`, `scope_verify`, `guard_check`, `audit_big_mode`, `recon_scan`, `web_posture`, `auth_audit`, `dns_tls_audit`, `ai_mcp_audit`, `egress_audit`, `anon_access_check`, `isolation_check`, `mass_assignment_check`, `storage_audit`, `internals_audit`, `secrets_scan`, `deps_supply_chain`, `attack_plan_build`, `report_build`, `fix_plan`, `retest_diff`, `sarif_export`, `evidence_verify`, `evidence_purge`, and `ai_agent_run`).
+All capabilities are exposed as typed MCP tools (`scope_init`, `scope_verify`, `guard_check`, `audit_big_mode`, `recon_scan`, `web_posture`, `auth_audit`, `auth_lifecycle_assess`, `temp_account_run`, `dns_tls_audit`, `ai_mcp_audit`, `egress_audit`, `anon_access_check`, `isolation_check`, `mass_assignment_check`, `storage_audit`, `internals_audit`, `secrets_scan`, `deps_supply_chain`, `attack_plan_build`, `report_build`, `fix_plan`, `retest_diff`, `sarif_export`, `evidence_verify`, `evidence_purge`, and `ai_agent_run`).
+
+## ID-Free Audit with Conditional Authentication
+
+Every Big Mode audit starts **without authentication or a user ID** and inspects everything reachable unauthenticated first. When real responses show authentication is required (`401`/`403` or protected/login routes), Big Mode automatically switches in priority order:
+
+1. **Client-provided test credentials** (`--isolation <file>` or `USER_A_TOKEN` / `USER_B_TOKEN` / `ADMIN_TOKEN` / `TENANT_2_TOKEN` env vars) — zero account creation.
+2. **Explicitly authorized temporary test accounts** (`"temp_account_test"` in `scope.allowed_actions` plus `temp_accounts` in `scope.json` or `--temp-auth-config <file>`): creates at most 2 minimal synthetic accounts with ephemeral in-memory passwords, runs authenticated isolation probes, deletes only audit-created test data/sessions/accounts in a guaranteed `finally` block (refusing log/audit/security paths), verifies deletion via post-cleanup checks, and reports anything unremoved.
+3. **Auth-required, not authorized**: preserves all unauthenticated findings and clearly reports the protected routes and authorization needed for deeper testing.
 
 Pass the bearer token in `initialize` (`params._meta.authorization`) or per `tools/call` (`params._meta.authorization`). Every target-touching tool also enforces scope validation, engagement window checks, and the `STOP` kill switch.
 
